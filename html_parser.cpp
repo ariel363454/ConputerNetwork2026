@@ -4,6 +4,7 @@
 
 using namespace std;
 
+// 擷取 HTML 標籤內所有 href 與 src 屬性值（支援雙引號、單引號與無引號，不分大小寫）。
 void extract_html_links(const string& html, vector<string>& links) {
     // 先逐段處理 <...>，避免把純文字中的 href= 誤認成屬性。
     const regex tag_pattern(R"(<[^>]*>)", regex::ECMAScript);
@@ -30,9 +31,11 @@ void extract_html_links(const string& html, vector<string>& links) {
 }
 
 #include "downloader.h"
+#include "state.h"
 
 namespace {
 
+// 判斷是否為非 HTTP 資源的特殊連結（錨點、data URI、javascript、mailto、tel），改寫時原樣保留。
 bool ignored_reference(const std::string& reference) {
     if (reference.empty() || reference[0] == '#') return true;
     const std::string lower = [&]() {
@@ -48,11 +51,15 @@ bool ignored_reference(const std::string& reference) {
 
 }
 
+// 將 HTML 內的 href / src 改寫為離線可開啟的本機相對路徑；不允許外部網站時，外部連結維持原 URL。
+// 若 only_existing 為 true，只有本機目標檔實際存在（下載成功）時才改寫，失敗或未下載的連結保留原始網址。
 bool rewrite_html_links(const string& html, const Url& current_url,
                         const filesystem::path& current_local_path,
                         const filesystem::path& output_directory,
                         bool allow_external, string& rewritten,
-                        string& error_message) {
+                        string& error_message,
+                        const Url* start_url,
+                        bool only_existing) {
     rewritten.clear();
     error_message.clear();
     const regex tag_pattern(R"(<[^>]*>)", regex::ECMAScript);
@@ -87,15 +94,28 @@ bool rewrite_html_links(const string& html, const Url& current_url,
                 } else if (reference.compare(0, 2, "//") == 0 || reference[0] != '#') {
                     resolve_url(current_url, reference, target, resolve_error);
                 }
-                if (resolve_error.empty() && (allow_external || is_same_host(target, current_url))) {
-                    filesystem::path target_path;
-                    if (url_to_local_path(target, output_directory, target_path, resolve_error)) {
-                        error_code path_error;
-                        filesystem::path relative = filesystem::relative(
-                            target_path, current_local_path.parent_path(), path_error);
-                        if (!path_error) {
-                            replacement = relative.generic_string();
+                const Url& base_host_url = start_url != nullptr ? *start_url : current_url;
+                if (resolve_error.empty()) {
+                    if (allow_external || is_same_host(target, base_host_url)) {
+                        filesystem::path target_path;
+                        if (url_to_local_path(target, output_directory, target_path, resolve_error, start_url)) {
+                            error_code exists_error;
+                            if (!only_existing ||
+                                (filesystem::is_regular_file(target_path, exists_error) && !exists_error)) {
+                                const filesystem::path from_dir = current_local_path.parent_path().lexically_normal();
+                                const filesystem::path relative =
+                                    target_path.lexically_normal().lexically_relative(from_dir);
+                                if (!relative.empty()) {
+                                    replacement = relative.generic_string();
+                                }
+                            } else {
+                                // 目標檔案下載失敗或未下載：以完整原始網址取代，避免離線點擊顯示找不到本機檔案。
+                                replacement = url_to_string(target);
+                            }
                         }
+                    } else if (only_existing) {
+                        // 外部連結未允許下載時，統一以完整原始網址保留（包含 //host 形式）。
+                        replacement = url_to_string(target);
                     }
                 }
             }

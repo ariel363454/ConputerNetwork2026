@@ -15,6 +15,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -28,6 +29,7 @@ namespace {
 const char* const TEMPORARY_FILE_NAME = ".downloader_response.tmp";
 atomic<size_t> next_temp_id{1};
 
+// 安全刪除檔案（透過 error_code 忽略檔案不存在等錯誤，避免清理階段丟出例外）。
 void remove_quietly(const fs::path& path) {
     error_code ignored;
     fs::remove(path, ignored);
@@ -63,6 +65,7 @@ struct WorkerSlot {
     chrono::steady_clock::time_point start_time{};
 };
 
+// 單檔模式進度列：以 '\r' 原地覆蓋輸出已下載位元組、進度條、百分比、預估剩餘時間（ETA）與速度。
 void print_progress(const string& label, const ProgressState& state,
                     chrono::steady_clock::time_point start) {
     const size_t current = state.current.load();
@@ -83,6 +86,7 @@ void print_progress(const string& label, const ProgressState& state,
     cout << " speed " << setprecision(1) << speed << " B/s" << flush;
 }
 
+// 印出單一 worker 槽位的下載進度（未知大小如 chunked 時顯示 --% 與 ETA --）。
 void print_worker_progress(const WorkerSlot& slot) {
     const size_t current = slot.current.load();
     const size_t total = slot.total.load();
@@ -103,6 +107,7 @@ void print_worker_progress(const WorkerSlot& slot) {
     cout << " speed " << setprecision(1) << speed << " B/s";
 }
 
+// 將路徑片段中跨平台非法字元與控制字元替換為 '_'，避免寫檔失敗。
 string safe_component(const string& component) {
     string safe;
     for (unsigned char character : component) {
@@ -122,8 +127,10 @@ string safe_component(const string& component) {
 
 }
 
+// 將 URL 對應到輸出目錄下的本機檔案路徑（目錄 URL 自動補 index.htm，外部 host 獨立建子目錄）。
 bool url_to_local_path(const Url& url, const fs::path& output_directory,
-                       fs::path& local_path, string& error_message) {
+                       fs::path& local_path, string& error_message,
+                       const Url* start_url) {
     error_message.clear();
     if (output_directory.empty()) {
         error_message = "輸出目錄不可為空。";
@@ -136,6 +143,16 @@ bool url_to_local_path(const Url& url, const fs::path& output_directory,
     const bool directory_url = url_path.empty() || url_path.back() == '/';
 
     fs::path result = output_directory;
+    // 外部網站（host 與起始網站不同）存放在獨立子目錄下，避免覆蓋起始網站的同名檔案（例如 index.htm）。
+    if (start_url != nullptr && !is_same_host(url, *start_url)) {
+        string host_dir = url.host;
+        for (char& c : host_dir) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+        }
+        if (url.port != 80) host_dir += "_" + to_string(url.port);
+        result /= safe_component(host_dir);
+    }
+    const fs::path host_root = result;
     size_t start = 0;
     while (start < url_path.size()) {
         while (start < url_path.size() && url_path[start] == '/') ++start;
@@ -150,7 +167,7 @@ bool url_to_local_path(const Url& url, const fs::path& output_directory,
         start = end + 1;
     }
 
-    if (directory_url || result == output_directory) {
+    if (directory_url || result == host_root) {
         result /= "index.htm";
     }
     local_path = result;
@@ -167,6 +184,7 @@ enum class PageResult {
     Stopped
 };
 
+// 回傳轉成全小寫的字串副本（供副檔名與 MIME 比對使用）。
 string to_lower_copy(string text) {
     for (char& c : text) {
         if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
@@ -229,6 +247,7 @@ string content_type_extension(const HttpResponse& response) {
     return "";
 }
 
+// 判斷副檔名是否為常見非 HTML 靜態資源（用於連線前預略過，避免浪費不必要連線）。
 bool is_known_static_asset_extension(const string& ext) {
     static const unordered_set<string> kStatic = {
         "jpg", "png", "gif", "bmp", "webp", "svg", "ico",
@@ -241,6 +260,7 @@ bool is_known_static_asset_extension(const string& ext) {
     return kStatic.count(ext) > 0;
 }
 
+// 從 HTML 文字擷取所有可下載子連結並轉成絕對 URL（過濾 # 錨點、mailto:、javascript:、data:）。
 void extract_links_from_html_text(const Url& page_url, const string& html,
                                   vector<Url>& children) {
     children.clear();
@@ -282,13 +302,17 @@ bool parse_response_content_length(const HttpResponse& response, size_t& length)
     return false;
 }
 
+// 下載單一物件的核心實作：支援最多 5 次 3xx 重導向、類型／大小過濾、HTML 連結改寫與原子搬移。
+// 資料一律先寫入各執行緒獨立暫存檔（.downloader_response.<id>.tmp），完整成功才 rename 進正式路徑。
 PageResult download_page_impl(const Url& url, const fs::path& output_directory,
                               fs::path& saved_path, string& error_message,
                               bool allow_external, ProgressCallback external_progress,
                               mutex* file_mutex,
                               const unordered_set<string>& allowed_types,
                               size_t min_size, size_t max_size,
-                              bool need_links, vector<Url>& discovered_links) {
+                              bool need_links, vector<Url>& discovered_links,
+                              const Url* start_url = nullptr,
+                              bool rewrite_html_now = true) {
     discovered_links.clear();
     Url current_url = url;
     constexpr int max_redirects = 5;
@@ -316,7 +340,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return PageResult::Stopped;
         }
         fs::path display_path;
-        url_to_local_path(current_url, output_directory, display_path, error_message);
+        url_to_local_path(current_url, output_directory, display_path, error_message, start_url);
         const auto start_time = chrono::steady_clock::now();
         const string progress_label = "下載: " + current_url.host + current_url.path +
                                       " -> " + display_path.string();
@@ -454,7 +478,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return PageResult::Failed;
         }
         if (!url_to_local_path(current_url, output_directory, saved_path,
-                               error_message)) {
+                               error_message, start_url)) {
             remove_quietly(temporary_path);
             return PageResult::Failed;
         }
@@ -498,20 +522,22 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             if (need_links) {
                 extract_links_from_html_text(current_url, html, discovered_links);
             }
-            string rewritten;
-            if (!rewrite_html_links(html, current_url, saved_path,
-                                    output_directory, allow_external,
-                                    rewritten, error_message)) {
-                remove_quietly(temporary_path);
-                return PageResult::Failed;
-            }
-            ofstream rewritten_output(temporary_path, ios::binary | ios::trunc);
-            rewritten_output.write(rewritten.data(), static_cast<streamsize>(rewritten.size()));
-            rewritten_output.close();
-            if (!rewritten_output) {
-                error_message = "寫入改寫後 HTML 失敗。";
-                remove_quietly(temporary_path);
-                return PageResult::Failed;
+            if (rewrite_html_now) {
+                string rewritten;
+                if (!rewrite_html_links(html, current_url, saved_path,
+                                        output_directory, allow_external,
+                                        rewritten, error_message, start_url)) {
+                    remove_quietly(temporary_path);
+                    return PageResult::Failed;
+                }
+                ofstream rewritten_output(temporary_path, ios::binary | ios::trunc);
+                rewritten_output.write(rewritten.data(), static_cast<streamsize>(rewritten.size()));
+                rewritten_output.close();
+                if (!rewritten_output) {
+                    error_message = "寫入改寫後 HTML 失敗。";
+                    remove_quietly(temporary_path);
+                    return PageResult::Failed;
+                }
             }
         } else if (need_links) {
             const string ext_saved = canonical_type(saved_path.extension().string());
@@ -558,6 +584,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
 
 }
 
+// 單檔下載公開介面（不含過濾與外部 worker 池，供獨立呼叫與單元測試使用）。
 bool download_page(const Url& url, const fs::path& output_directory,
                    fs::path& saved_path, string& error_message,
                    bool allow_external) {
@@ -568,6 +595,7 @@ bool download_page(const Url& url, const fs::path& output_directory,
                               0, 0, false, unused_links) == PageResult::Saved;
 }
 
+// 全站遞迴下載主控函式：管理斷點續傳還原、Worker Thread Pool、即時顯示執行緒與停止存檔。
 bool download_site(const Url& start_url, const fs::path& output_directory,
                    size_t max_depth, bool allow_external,
                    string& error_message,
@@ -588,6 +616,8 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
     size_t failed_files = 0;
     size_t skipped_files = 0;
     uintmax_t downloaded_bytes = 0;
+    // 追蹤每個已寫入的本機相對路徑與大小（避免像 / 與 /index.htm 寫到同一個檔案時重複計算統計）。
+    unordered_map<string, uintmax_t> saved_file_sizes;
     DownloadQueue queue;
 
     // 去除輸出目錄結尾多餘的斜線，確保 lexically_relative 不會產生 "../"。
@@ -619,9 +649,12 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                 fs::is_regular_file(local_file, file_error) && !file_error) {
                 progress.done.push_back(entry);
                 queue.mark_done(entry.url);
-                ++downloaded_files;
                 const uintmax_t file_size = fs::file_size(local_file, file_error);
-                if (!file_error) downloaded_bytes += file_size;
+                const uintmax_t recorded_size = file_error ? 0 : file_size;
+                if (saved_file_sizes.emplace(entry.local_path, recorded_size).second) {
+                    ++downloaded_files;
+                    downloaded_bytes += recorded_size;
+                }
             } else {
                 queue.add_task({entry.url, entry.depth});
             }
@@ -712,10 +745,12 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
     for (size_t worker_id = 0; worker_id < worker_count; ++worker_id) {
         workers.emplace_back([&, worker_id]() {
             WorkerSlot& slot = *slots[worker_id];
+            // Worker 主迴圈：等待佇列有工作或結束／停止訊號，網路 I/O 期間完全不持有任何 mutex。
             while (true) {
                 DownloadTask task;
                 {
                     unique_lock<mutex> lock(state_mutex);
+                    // 每 200ms 喚醒一次重查 stop_requested()，確保所有等待中 worker 都能即時收工。
                     state_cv.wait_for(lock, chrono::milliseconds(200), [&]() {
                         return finished || stop_requested() || !queue.empty();
                     });
@@ -731,7 +766,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
 
                 fs::path display_path;
                 string path_error;
-                url_to_local_path(task.url, output_directory, display_path, path_error);
+                url_to_local_path(task.url, output_directory, display_path, path_error, &start_url);
                 {
                     lock_guard<mutex> lock(display_mutex);
                     slot.label = "下載: " + task.url.host + task.url.path +
@@ -754,7 +789,8 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                     task.url, output_directory, saved_path, download_error,
                     allow_external, progress_callback, &file_mutex,
                     allowed_set, min_size, max_size,
-                    task.depth < max_depth, discovered_links);
+                    task.depth < max_depth, discovered_links, &start_url,
+                    /*rewrite_html_now=*/false);
 
                 slot.active.store(false);
 
@@ -792,13 +828,21 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                                            allow_external);
                         }
                     } else {
-                        progress.done.push_back({task.url, task.depth,
-                                                 saved_path.lexically_normal()
-                                                     .lexically_relative(base_directory)
-                                                     .generic_string()});
-                        if (has_size) {
-                            ++downloaded_files;
-                            downloaded_bytes += file_size;
+                        const string rel_path = saved_path.lexically_normal()
+                                                    .lexically_relative(base_directory)
+                                                    .generic_string();
+                        const uintmax_t recorded_size = has_size ? file_size : 0;
+                        auto existing = saved_file_sizes.find(rel_path);
+                        if (existing == saved_file_sizes.end()) {
+                            progress.done.push_back({task.url, task.depth, rel_path});
+                            saved_file_sizes.emplace(rel_path, recorded_size);
+                            if (has_size) {
+                                ++downloaded_files;
+                                downloaded_bytes += recorded_size;
+                            }
+                        } else if (has_size) {
+                            downloaded_bytes = downloaded_bytes - existing->second + recorded_size;
+                            existing->second = recorded_size;
                         }
                         for (const Url& child : discovered_links) {
                             queue.add_link(child, start_url, task.depth, max_depth,
@@ -808,6 +852,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                         failed_snapshot = failed_files;
                         bytes_snapshot = downloaded_bytes;
                     }
+                    // 唯有佇列清空且沒有任何 worker 仍在下載／解析子連結時，才算全站下載完成。
                     --active_workers;
                     if (!finished && queue.empty() && active_workers == 0) {
                         finished = true;
@@ -874,6 +919,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         cout << "，共 " << downloaded_bytes << " bytes\n";
     };
 
+    // 若為使用者停止：將所有中斷中任務與佇列剩餘任務合併為 pending，原子寫入進度檔供下次續傳。
     if (stop_requested()) {
         progress.pending.clear();
         for (const DownloadTask& task : interrupted_tasks) {
@@ -898,6 +944,54 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
     if (start_page_failed) {
         error_message = start_page_error;
         return false;
+    }
+
+    // 遞迴下載全部完成後統一改寫已儲存的 HTML：只有目標檔實際存在於磁碟時才改為本機相對路徑，
+    // 下載失敗（如 404）、被過濾或超過深度的連結則以完整原始網址取代，避免離線點擊找不到檔案。
+    // （depth == 0 只抓單頁不遞迴，維持原始 HTML 內容不更動。）
+    if (max_depth > 0) {
+        for (const ProgressEntry& entry : progress.done) {
+            const fs::path html_path = base_directory / entry.local_path;
+            const string ext = canonical_type(html_path.extension().string());
+            if (ext != "html") continue;
+            ifstream input(html_path, ios::binary);
+            if (!input) continue;
+            const string html((istreambuf_iterator<char>(input)), {});
+            input.close();
+
+            string rewritten;
+            string rewrite_error;
+            if (!rewrite_html_links(html, entry.url, html_path, output_directory,
+                                    allow_external, rewritten, rewrite_error,
+                                    &start_url, /*only_existing=*/true)) {
+                continue;
+            }
+            if (rewritten == html) continue;
+
+            const fs::path temp_rewrite = html_path.string() + ".rewrite.tmp";
+            ofstream rewritten_output(temp_rewrite, ios::binary | ios::trunc);
+            rewritten_output.write(rewritten.data(), static_cast<streamsize>(rewritten.size()));
+            rewritten_output.close();
+            if (!rewritten_output) {
+                remove_quietly(temp_rewrite);
+                continue;
+            }
+            error_code rename_error;
+            fs::rename(temp_rewrite, html_path, rename_error);
+            if (rename_error) {
+                remove_quietly(temp_rewrite);
+                continue;
+            }
+            error_code size_error;
+            const uintmax_t new_size = fs::file_size(html_path, size_error);
+            if (!size_error) {
+                auto it = saved_file_sizes.find(entry.local_path);
+                if (it != saved_file_sizes.end()) {
+                    downloaded_bytes = downloaded_bytes - it->second + new_size;
+                    it->second = new_size;
+                }
+            }
+        }
     }
 
     print_summary();

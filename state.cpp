@@ -16,11 +16,13 @@ std::string lowercase(const std::string& text) {
 
 }
 
+// 產生正規化 URL 去重鍵（小寫 scheme://host:port + path），避免大小寫差異造成重複抓取。
 std::string DownloadQueue::url_key(const Url& url) {
     return lowercase(url.scheme) + "://" + lowercase(url.host) + ":" +
            std::to_string(url.port) + url.path;
 }
 
+// 加入起始頁（深度 0），若已存在去重集合則略過。
 bool DownloadQueue::add_start_url(const Url& url) {
     if (!scheduled_urls_.insert(url_key(url)).second) {
         return false;
@@ -29,6 +31,7 @@ bool DownloadQueue::add_start_url(const Url& url) {
     return true;
 }
 
+// 加入下一層子連結（depth + 1）；超過最大深度或重複 URL 時拒絕加入。
 bool DownloadQueue::add_link(const Url& url, std::size_t depth,
                              std::size_t max_depth) {
     // depth 0 代表只下載起始頁，不加入任何下一層連結。
@@ -42,6 +45,7 @@ bool DownloadQueue::add_link(const Url& url, std::size_t depth,
     return true;
 }
 
+// 依外部網站開關檢查 host，通過後才加入下一層佇列。
 bool DownloadQueue::add_link(const Url& url, const Url& start_url,
                              std::size_t depth, std::size_t max_depth,
                              bool allow_external) {
@@ -81,6 +85,7 @@ void DownloadQueue::mark_done(const Url& url) {
     scheduled_urls_.insert(url_key(url));
 }
 
+// 將 Url 序列化為單行字串（預設 port 80 省略，空白字元轉百分比編碼以維持 tab 分隔格式）。
 std::string url_to_string(const Url& url) {
     std::string text = url.scheme + "://" + url.host;
     if (url.port != 80) text += ":" + std::to_string(url.port);
@@ -99,6 +104,7 @@ std::filesystem::path progress_file_path(const std::filesystem::path& output_dir
     return output_directory / ".downloader_progress";
 }
 
+// 原子寫入進度檔：先寫入 .downloader_progress.tmp，確認完整寫出後再 rename 覆蓋正式進度檔。
 bool save_progress(const std::filesystem::path& output_directory,
                    const ProgressData& progress, std::string& error_message) {
     const std::filesystem::path final_path = progress_file_path(output_directory);
@@ -161,6 +167,7 @@ bool save_progress(const std::filesystem::path& output_directory,
     return true;
 }
 
+// 刪除進度檔與可能殘留的進度暫存檔（全部下載完成或重新下載時呼叫）。
 void remove_progress(const std::filesystem::path& output_directory) {
     const std::filesystem::path final_path = progress_file_path(output_directory);
     std::error_code ignored;
@@ -221,6 +228,7 @@ bool is_safe_relative_path(const std::string& text) {
 
 }
 
+// 讀取並嚴格驗證進度檔：檢查檔頭版本、二進位亂碼、重複欄位、路徑安全性與 end 結尾標記。
 bool load_progress(const std::filesystem::path& output_directory,
                    ProgressData& progress, std::string& error_message) {
     progress = ProgressData{};
@@ -371,6 +379,7 @@ bool load_progress(const std::filesystem::path& output_directory,
     return true;
 }
 
+// 依進度檔 done 清單刪除所有先前已完成的檔案，並由內往外清理變空的子目錄（保留輸出目錄本身）。
 std::size_t delete_completed_files(const std::filesystem::path& output_directory,
                                    const ProgressData& progress) {
     std::filesystem::path base = output_directory.lexically_normal();

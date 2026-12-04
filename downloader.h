@@ -9,7 +9,8 @@
 
 bool url_to_local_path(const Url& url, const std::filesystem::path& output_directory,
                        std::filesystem::path& local_path,
-                       std::string& error_message);
+                       std::string& error_message,
+                       const Url* start_url = nullptr);
 
 bool download_page(const Url& url, const std::filesystem::path& output_directory,
                    std::filesystem::path& saved_path,

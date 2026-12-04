@@ -14,6 +14,8 @@ bool rewrite_html_links(const std::string& html, const Url& current_url,
                         const std::filesystem::path& current_local_path,
                         const std::filesystem::path& output_directory,
                         bool allow_external, std::string& rewritten,
-                        std::string& error_message);
+                        std::string& error_message,
+                        const Url* start_url = nullptr,
+                        bool only_existing = false);
 
 #endif

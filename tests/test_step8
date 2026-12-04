@@ -1,0 +1,555 @@
+#!/bin/sh
+# 步驟 8（進階功能 1）：多檔同時下載（worker thread pool + 上限 1 / 3 / 5 + thread-safe 統計與續傳）
+set -u
+
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/downloader_step8.XXXXXX")
+trap 'rm -rf "$TEST_DIR"' EXIT
+PASS=0
+FAIL=0
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+
+SOURCES="main.cpp ui.cpp url.cpp http.cpp downloader.cpp html_parser.cpp state.cpp control.cpp"
+if c++ -std=c++17 -pthread -Wall -Wextra -pedantic $SOURCES \
+    -o "$TEST_DIR/downloader" >"$TEST_DIR/compile.log" 2>&1; then
+    pass "完整編譯"
+else
+    cat "$TEST_DIR/compile.log"
+    fail "完整編譯"
+    exit 1
+fi
+
+# 參數驗證：--concurrency 必須為 1~64 正整數
+BAD_OK=1
+for bad in 0 -1 abc 65; do
+    if "$TEST_DIR/downloader" "http://127.0.0.1:1/index.htm" "$TEST_DIR/bad" --concurrency "$bad" \
+        </dev/null >/dev/null 2>&1; then
+        BAD_OK=0
+    fi
+done
+if [ "$BAD_OK" -eq 1 ]; then
+    pass "拒絕無效的 --concurrency 參數（0 / -1 / abc / 65）"
+else
+    fail "拒絕無效的 --concurrency 參數"
+fi
+
+BAD_TYPES_OK=1
+for bad in "" ",jpg" "jpg," "../bad" "."; do
+    if "$TEST_DIR/downloader" "http://127.0.0.1:1/index.htm" "$TEST_DIR/badt" --types "$bad" \
+        </dev/null >/dev/null 2>&1; then
+        BAD_TYPES_OK=0
+    fi
+done
+if [ "$BAD_TYPES_OK" -eq 1 ]; then
+    pass "拒絕無效的 --types 參數"
+else
+    fail "拒絕無效的 --types 參數"
+fi
+
+BAD_SIZE_OK=1
+for bad in 0 -10 abc 10TB; do
+    if "$TEST_DIR/downloader" "http://127.0.0.1:1/index.htm" "$TEST_DIR/bads" --min-size "$bad" \
+        </dev/null >/dev/null 2>&1; then
+        BAD_SIZE_OK=0
+    fi
+done
+if "$TEST_DIR/downloader" "http://127.0.0.1:1/index.htm" "$TEST_DIR/bads" \
+    --min-size 200KB --max-size 100KB </dev/null >/dev/null 2>&1; then
+    BAD_SIZE_OK=0
+fi
+if [ "$BAD_SIZE_OK" -eq 1 ]; then
+    pass "拒絕無效的大小限制參數（0 / -10 / abc / 10TB / min>max）"
+else
+    fail "拒絕無效的大小限制參數"
+fi
+
+# 使用 Python 執行端對端多執行緒測試（峰值同時連線數 1 / 3 / 5、統計正確性、多執行緒停止與續傳）
+python3 - "$TEST_DIR/downloader" "$TEST_DIR" <<'PY'
+import http.server, os, subprocess, sys, threading, time
+
+BIN, WORK = sys.argv[1], sys.argv[2]
+failures = 0
+
+def report(ok, msg):
+    global failures
+    print(("PASS: " if ok else "FAIL: ") + msg)
+    if not ok:
+        failures += 1
+
+# ---- 1. 上限 1 / 3 / 5 同時連線數測試 ----
+lock = threading.Lock()
+active = 0
+peak = 0
+delay_files = {f"/f{i}.bin": bytes([65 + i]) * (1024 * (i + 1)) for i in range(8)}
+index_html = ("<html>" + "".join(f'<img src="f{i}.bin">' for i in range(8)) + "</html>").encode()
+
+class ConcurrencyHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        global active, peak
+        if self.path == "/index.htm":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(index_html)))
+            self.end_headers()
+            self.wfile.write(index_html)
+            return
+        body = delay_files.get(self.path)
+        if body is None:
+            self.send_error(404); return
+        with lock:
+            active += 1
+            if active > peak:
+                peak = active
+        try:
+            time.sleep(0.35)
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        finally:
+            with lock:
+                active -= 1
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), ConcurrencyHandler)
+srv.daemon_threads = True
+port = srv.server_address[1]
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+for limit in (1, 3, 5):
+    with lock:
+        active = 0
+        peak = 0
+    out_dir = os.path.join(WORK, f"conc_{limit}")
+    p = subprocess.run(
+        [BIN, f"http://127.0.0.1:{port}/index.htm", out_dir, "--depth", "1", "--concurrency", str(limit)],
+        stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30
+    )
+    actual_bytes = sum(
+        os.path.getsize(os.path.join(root, f))
+        for root, _, files in os.walk(out_dir) for f in files
+    )
+    ok_peak = (peak == limit)
+    ok_summary = (f"成功 9 個、失敗 0 個，共 {actual_bytes} bytes" in p.stdout)
+    ok_files = all(
+        os.path.isfile(os.path.join(out_dir, f"f{i}.bin")) and
+        open(os.path.join(out_dir, f"f{i}.bin"), "rb").read() == delay_files[f"/f{i}.bin"]
+        for i in range(8)
+    )
+    no_tmp = not any(name.endswith(".tmp") for name in os.listdir(out_dir))
+    report(
+        p.returncode == 0 and ok_peak and ok_summary and ok_files and no_tmp,
+        f"上限 {limit}：峰值同時連線={peak}、統計與實體檔一致（9 檔 / {actual_bytes} bytes）"
+    )
+    if not (p.returncode == 0 and ok_peak and ok_summary and ok_files and no_tmp):
+        print(p.stdout, p.stderr)
+
+srv.shutdown()
+
+# ---- 2. 高併發去重 + 混合成功/失敗統計一致性測試（27 個成功 + 3 個 404 + 重複連結）----
+stress_files = {f"/item_{i}.dat": (f"DATA-{i}-" * 100).encode() for i in range(27)}
+links = [f'<a href="item_{i}.dat">{i}</a>' for i in range(27)]
+# 故意加入重複連結與 3 個壞連結
+links += [f'<a href="item_{i}.dat">dup</a>' for i in range(10)]
+links += ['<img src="missing_1.png">', '<img src="missing_2.png">', '<img src="missing_3.png">']
+stress_index = ("<html>" + "".join(links) + "</html>").encode()
+stress_counts = {}
+stress_lock = threading.Lock()
+
+class StressHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with stress_lock:
+            stress_counts[self.path] = stress_counts.get(self.path, 0) + 1
+        if self.path == "/index.htm":
+            body = stress_index
+            ctype = "text/html"
+        elif self.path in stress_files:
+            body = stress_files[self.path]
+            ctype = "application/octet-stream"
+        else:
+            self.send_error(404); return
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), StressHandler)
+srv2.daemon_threads = True
+port2 = srv2.server_address[1]
+threading.Thread(target=srv2.serve_forever, daemon=True).start()
+
+out_stress = os.path.join(WORK, "stress")
+p = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port2}/index.htm", out_stress, "--depth", "1", "--concurrency", "5"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30
+)
+actual_bytes = sum(
+    os.path.getsize(os.path.join(root, f))
+    for root, _, files in os.walk(out_stress) for f in files
+)
+no_dups = all(cnt == 1 for cnt in stress_counts.values())
+ok_stress = (
+    p.returncode == 0 and
+    no_dups and
+    f"成功 28 個、失敗 3 個，共 {actual_bytes} bytes" in p.stdout
+)
+report(ok_stress, f"5 執行緒併發去重與統計正確（成功 28、失敗 3、無重複請求）")
+if not ok_stress:
+    print("counts:", stress_counts)
+    print(p.stdout, p.stderr)
+srv2.shutdown()
+
+# ---- 3. 多執行緒下載途中停止 → 繼續（相容步驟 7）----
+fast_mode = False
+stop_reqs = []
+stop_lock = threading.Lock()
+stop_index = (
+    '<html><a href="fast1.htm">1</a><img src="slow1.bin">'
+    '<img src="slow2.bin"><img src="slow3.bin"><a href="fast2.htm">2</a></html>'
+).encode()
+
+class MultiStopHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with stop_lock:
+            stop_reqs.append(self.path)
+        try:
+            if self.path == "/index.htm":
+                body, ctype = stop_index, "text/html"
+            elif self.path in ("/fast1.htm", "/fast2.htm"):
+                body, ctype = b"<html>fast</html>", "text/html"
+            elif self.path in ("/slow1.bin", "/slow2.bin", "/slow3.bin"):
+                if fast_mode:
+                    body, ctype = b"S" * 1024, "application/octet-stream"
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "10000000")
+                    self.end_headers()
+                    for _ in range(300):
+                        self.wfile.write(b"x" * 1024); self.wfile.flush(); time.sleep(0.1)
+                    return
+            else:
+                self.send_error(404); return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+srv3 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MultiStopHandler)
+srv3.daemon_threads = True
+port3 = srv3.server_address[1]
+threading.Thread(target=srv3.serve_forever, daemon=True).start()
+
+out_ms = os.path.join(WORK, "multi_stop")
+proc = subprocess.Popen(
+    [BIN, f"http://127.0.0.1:{port3}/index.htm", out_ms, "--depth", "1", "--concurrency", "3"],
+    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+)
+time.sleep(1.5)
+proc.stdin.write("q\n"); proc.stdin.flush()
+stop_out, _ = proc.communicate(timeout=10)
+leftover_tmps = [n for n in os.listdir(out_ms) if n.endswith(".tmp")]
+prog_file = os.path.join(out_ms, ".downloader_progress")
+prog_text = open(prog_file).read() if os.path.isfile(prog_file) else ""
+done_urls = {l.split("\t")[2] for l in prog_text.splitlines() if l.startswith("done\t")}
+pending_urls = {l.split("\t")[2] for l in prog_text.splitlines() if l.startswith("pending\t")}
+stop_ok = (
+    proc.returncode == 0 and
+    "下載已停止" in stop_out and
+    len(leftover_tmps) == 0 and
+    os.path.isfile(prog_file) and
+    done_urls.isdisjoint(pending_urls) and
+    len(pending_urls) >= 1
+)
+report(stop_ok, "3 執行緒下載中按 q 停止：無殘留暫存檔、進度檔 done/pending 不重疊")
+if not stop_ok:
+    print(stop_out, "tmps:", leftover_tmps, "prog:\n", prog_text)
+
+fast_mode = True
+with stop_lock:
+    stop_reqs.clear()
+p_res = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port3}/index.htm", out_ms, "--depth", "1", "--concurrency", "3"],
+    input="1\n", text=True, capture_output=True, timeout=15
+)
+done_paths = {"/" + u.split("/", 3)[3] for u in done_urls}
+re_requested_done = done_paths.intersection(stop_reqs)
+all_present = all(
+    os.path.isfile(os.path.join(out_ms, f))
+    for f in ("index.htm", "fast1.htm", "fast2.htm", "slow1.bin", "slow2.bin", "slow3.bin")
+)
+resume_ok = (
+    p_res.returncode == 0 and
+    "下載完成" in p_res.stdout and
+    len(re_requested_done) == 0 and
+    all_present and
+    not os.path.exists(prog_file)
+)
+report(resume_ok, "3 執行緒停止後選繼續：已完成未重抓、剩餘全補齊並刪除進度檔")
+if not resume_ok:
+    print("re_requested_done:", re_requested_done, "reqs:", stop_reqs)
+    print(p_res.stdout, p_res.stderr)
+
+srv3.shutdown()
+
+# ---- 4. 檔案類型過濾（副檔名 + Content-Type + 遞迴深度 + 多執行緒）----
+filter_reqs = []
+filter_lock = threading.Lock()
+filter_pages = {
+    "/index.htm": (
+        '<html><img src="a.jpg"><img src="b.JPEG"><img src="c.png">'
+        '<link href="style.css"><img src="img_jpg"><img src="img_png">'
+        '<a href="page2.htm">p2</a></html>'
+    ).encode(),
+    "/page2.htm": b'<html><img src="deep.jpg"><img src="deep.gif"></html>',
+    "/a.jpg": b"JPG-A",
+    "/b.JPEG": b"JPEG-B",
+    "/c.png": b"PNG-C",
+    "/style.css": b"body{}",
+    "/img_jpg": b"MIME-JPG",
+    "/img_png": b"MIME-PNG",
+    "/deep.jpg": b"DEEP-JPG",
+    "/deep.gif": b"DEEP-GIF",
+}
+filter_mimes = {
+    "/index.htm": "text/html; charset=utf-8",
+    "/page2.htm": "text/html",
+    "/a.jpg": "application/octet-stream",  # 刻意給泛用 MIME，驗證能靠副檔名比對
+    "/b.JPEG": "image/jpeg",
+    "/c.png": "image/png",
+    "/style.css": "text/css",
+    "/img_jpg": "image/jpeg",              # 無副檔名，驗證靠 Content-Type 比對
+    "/img_png": "image/png",               # 無副檔名，驗證 header 階段就略過
+    "/deep.jpg": "image/jpeg",
+    "/deep.gif": "image/gif",
+}
+
+class FilterHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        with filter_lock:
+            filter_reqs.append(self.path)
+        body = filter_pages.get(self.path)
+        if body is None:
+            self.send_error(404); return
+        self.send_response(200)
+        self.send_header("Content-Type", filter_mimes[self.path])
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except OSError:
+            pass
+
+srv4 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FilterHandler)
+srv4.daemon_threads = True
+port4 = srv4.server_address[1]
+threading.Thread(target=srv4.serve_forever, daemon=True).start()
+
+# 4a: --types jpg --depth 1（只存 a.jpg / b.JPEG / img_jpg，c.png 與 style.css 連線前就預略過）
+out_f1 = os.path.join(WORK, "filter_jpg_d1")
+filter_reqs.clear()
+p_f1 = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port4}/index.htm", out_f1, "--depth", "1", "--types", "jpg"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=15
+)
+saved_f1 = sorted(os.listdir(out_f1))
+ok_f1 = (
+    p_f1.returncode == 0 and
+    saved_f1 == ["a.jpg", "b.JPEG", "img_jpg"] and
+    "/c.png" not in filter_reqs and
+    "/style.css" not in filter_reqs
+)
+report(ok_f1, "檔案類型過濾 --types jpg（副檔名+別名+Content-Type，且不抓 png/css）")
+if not ok_f1:
+    print("saved:", saved_f1, "reqs:", filter_reqs)
+    print(p_f1.stdout, p_f1.stderr)
+
+# 4b: --types jpg --depth 2 --concurrency 3（跨層掃描 HTML 找到 deep.jpg，但不存 HTML 與 gif）
+out_f2 = os.path.join(WORK, "filter_jpg_d2")
+filter_reqs.clear()
+p_f2 = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port4}/index.htm", out_f2, "--depth", "2", "--concurrency", "3", "--types", ".JPG"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=15
+)
+saved_f2 = sorted(os.listdir(out_f2))
+ok_f2 = (
+    p_f2.returncode == 0 and
+    saved_f2 == ["a.jpg", "b.JPEG", "deep.jpg", "img_jpg"] and
+    "/deep.gif" not in filter_reqs
+)
+report(ok_f2, "檔案類型過濾搭配遞迴深度 2 與 3 執行緒（掃描子頁抓到 deep.jpg，未存 HTML/gif）")
+if not ok_f2:
+    print("saved:", saved_f2, "reqs:", filter_reqs)
+    print(p_f2.stdout, p_f2.stderr)
+
+# 4c: --types html,png --depth 1（同時允許多種類型）
+out_f3 = os.path.join(WORK, "filter_html_png")
+filter_reqs.clear()
+p_f3 = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port4}/index.htm", out_f3, "--depth", "1", "--types", "html,png"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=15
+)
+saved_f3 = sorted(os.listdir(out_f3))
+ok_f3 = (
+    p_f3.returncode == 0 and
+    saved_f3 == ["c.png", "img_png", "index.htm", "page2.htm"] and
+    "/a.jpg" not in filter_reqs and
+    "/b.JPEG" not in filter_reqs
+)
+report(ok_f3, "檔案類型過濾多種類型 --types html,png（僅存 HTML 與 PNG）")
+if not ok_f3:
+    print("saved:", saved_f3, "reqs:", filter_reqs)
+    print(p_f3.stdout, p_f3.stderr)
+
+srv4.shutdown()
+
+# ---- 5. 檔案大小限制（有 Content-Length 下載前預判 + 無 Content-Length chunked 處理）----
+size_index = (
+    '<html><a href="small.jpg">s</a><a href="exact.jpg">e</a>'
+    '<a href="large.jpg">l</a><a href="huge_cl.bin">h</a>'
+    '<a href="chunk_small.bin">cs</a><a href="chunk_big.bin">cb</a>'
+    '<a href="chunk_huge.bin">ch</a></html>'
+).encode()
+bytes_sent_by_path = {}
+size_lock = threading.Lock()
+
+class SizeHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        sent = 0
+        with size_lock:
+            bytes_sent_by_path[self.path] = 0
+        try:
+            if self.path == "/index.htm":
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(size_index)))
+                self.end_headers()
+                self.wfile.write(size_index)
+                sent = len(size_index)
+            elif self.path in ("/small.jpg", "/exact.jpg", "/large.jpg"):
+                lengths = {"/small.jpg": 10 * 1024, "/exact.jpg": 100 * 1024, "/large.jpg": 150 * 1024}
+                body = b"J" * lengths[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                sent = len(body)
+            elif self.path == "/huge_cl.bin":
+                # 宣告 50 MB，分段慢慢送；若 client 在 header 就拒絕，應該幾乎不收 body
+                self.send_response(200)
+                self.send_header("Content-Length", str(50 * 1024 * 1024))
+                self.end_headers()
+                for _ in range(500):
+                    time.sleep(0.05)
+                    self.wfile.write(b"H" * 16384)
+                    self.wfile.flush()
+                    sent += 16384
+                    with size_lock:
+                        bytes_sent_by_path[self.path] = sent
+            elif self.path == "/chunk_small.bin":
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunk = b"C" * (20 * 1024)
+                self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n0\r\n\r\n")
+                sent = len(chunk)
+            elif self.path == "/chunk_big.bin":
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunk = b"B" * (30 * 1024)
+                for _ in range(4):  # 共 120 KB
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    sent += len(chunk)
+                self.wfile.write(b"0\r\n\r\n")
+            elif self.path == "/chunk_huge.bin":
+                self.send_response(200)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                chunk = b"M" * (16 * 1024)
+                for _ in range(300):  # 若沒中止會送到 ~4.8 MB
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    sent += len(chunk)
+                    with size_lock:
+                        bytes_sent_by_path[self.path] = sent
+                    time.sleep(0.02)
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_error(404)
+        except OSError:
+            pass
+        finally:
+            with size_lock:
+                bytes_sent_by_path[self.path] = sent
+
+srv5 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), SizeHandler)
+srv5.daemon_threads = True
+port5 = srv5.server_address[1]
+threading.Thread(target=srv5.serve_forever, daemon=True).start()
+
+# 5a: --min-size 100KB --max-size 200KB --depth 1 --concurrency 3
+# 預期：exact.jpg (100KB)、large.jpg (150KB)、chunk_big.bin (120KB) 留下；
+# small.jpg (10KB) 與 huge_cl.bin (50MB) 在 header 階段即略過；
+# chunk_small.bin (20KB) 下載後檢查小於 100KB 刪除；chunk_huge.bin 串流中超過 200KB 立即中止。
+out_sz1 = os.path.join(WORK, "size_range")
+bytes_sent_by_path.clear()
+p_sz1 = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port5}/index.htm", out_sz1,
+     "--depth", "1", "--concurrency", "3", "--min-size", "100KB", "--max-size", "200KB"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20
+)
+saved_sz1 = sorted(os.listdir(out_sz1))
+no_tmp_sz1 = not any(n.endswith(".tmp") for n in saved_sz1)
+time.sleep(0.1)  # 等 server handler 執行緒完成 BrokenPipe 收尾
+with size_lock:
+    huge_cl_sent = bytes_sent_by_path.get("/huge_cl.bin", 999999)
+    chunk_huge_sent = bytes_sent_by_path.get("/chunk_huge.bin", 9999999)
+huge_cl_aborted = huge_cl_sent < 65536
+chunk_huge_aborted = chunk_huge_sent < 512 * 1024
+ok_sz1 = (
+    p_sz1.returncode == 0 and
+    no_tmp_sz1 and
+    saved_sz1 == ["chunk_big.bin", "exact.jpg", "large.jpg"] and
+    huge_cl_aborted and
+    chunk_huge_aborted
+)
+report(ok_sz1, "大小限制 100KB~200KB（Content-Length 預判 + chunked 串流中止與下載後檢查）")
+if not ok_sz1:
+    print("saved:", saved_sz1, "sent:", bytes_sent_by_path)
+    print(p_sz1.stdout, p_sz1.stderr)
+
+# 5b: 組合過濾 --types jpg --min-size 100KB --max-size 200KB --depth 1 --concurrency 3
+out_sz2 = os.path.join(WORK, "size_and_type")
+p_sz2 = subprocess.run(
+    [BIN, f"http://127.0.0.1:{port5}/index.htm", out_sz2,
+     "--depth", "1", "--concurrency", "3", "--types", "jpg", "--min-size", "100KB", "--max-size", "200KB"],
+    stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=20
+)
+saved_sz2 = sorted(os.listdir(out_sz2))
+ok_sz2 = (p_sz2.returncode == 0 and saved_sz2 == ["exact.jpg", "large.jpg"])
+report(ok_sz2, "複合條件（3 執行緒 + --types jpg + --min-size 100KB + --max-size 200KB）")
+if not ok_sz2:
+    print("saved:", saved_sz2)
+    print(p_sz2.stdout, p_sz2.stderr)
+
+srv5.shutdown()
+sys.exit(0 if failures == 0 else 1)
+PY
+PY_STATUS=$?
+if [ "$PY_STATUS" -eq 0 ]; then
+    PASS=$((PASS + 11))
+else
+    FAIL=$((FAIL + 1))
+fi
+
+echo "總計通過: ${PASS}，失敗: ${FAIL}"
+[ "$FAIL" -eq 0 ]
