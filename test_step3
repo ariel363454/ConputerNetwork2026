@@ -1,0 +1,120 @@
+#!/bin/sh
+set -eu
+
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/downloader_step3.XXXXXX")
+trap 'rm -rf "$TEST_DIR"' EXIT
+
+cat > "$TEST_DIR/test_step3.cpp" <<'CPP'
+#include "downloader.h"
+#include "http.h"
+#include "url.h"
+#include <arpa/inet.h>
+#include <cstring>
+#include <iostream>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+int failures = 0;
+void check(bool ok, const char* name) {
+    std::cout << (ok ? "PASS: " : "FAIL: ") << name << "\n";
+    if (!ok) ++failures;
+}
+
+bool response_from_socketpair(const char* text, HttpResponse& response) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return false;
+    send(sockets[1], text, std::strlen(text), 0);
+    close(sockets[1]);
+    std::string error;
+    const bool ok = receive_http_response(sockets[0], response, error);
+    if (!ok) std::cerr << error << "\n";
+    close(sockets[0]);
+    return ok;
+}
+
+int main() {
+    std::string error;
+    Url url;
+    bool ok = parse_url("http://example.com:8080/a/page.htm", url, error);
+    check(ok && url.scheme == "http" && url.host == "example.com" &&
+          url.port == 8080 && url.path == "/a/page.htm", "URL 解析 scheme/host/port/path");
+
+    Url base, resolved;
+    parse_url("http://example.com/dir/page.htm", base, error);
+    ok = resolve_url(base, "../img/a.jpg", resolved, error);
+    check(ok && resolved.path == "/img/a.jpg", "相對 URL ../ 解析");
+    ok = resolve_url(base, "//other.example/y", resolved, error);
+    check(ok && resolved.host == "other.example" && resolved.path == "/y", "網路路徑 //host 解析");
+
+    std::filesystem::path local;
+    parse_url("http://example.com/a/", url, error);
+    ok = url_to_local_path(url, "/tmp/site", local, error);
+    check(ok && local.string() == "/tmp/site/a/index.htm", "目錄 URL 補 index.htm");
+    parse_url("http://example.com/a:bad?.htm", url, error);
+    ok = url_to_local_path(url, "/tmp/site", local, error);
+    check(ok && local.string().find("a_bad") != std::string::npos, "本機檔名非法字元替換");
+
+    HttpResponse response;
+    ok = response_from_socketpair(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", response);
+    check(ok && response.status_code == 200 && response.body == "hello" &&
+          response.body_start > 0, "Content-Length response");
+
+    ok = response_from_socketpair(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+        "5\r\nhello\r\n0\r\n\r\n", response);
+    check(ok && response.body == "hello", "chunked response");
+
+    ok = response_from_socketpair(
+        "HTTP/1.1 302 Found\r\nLocation: /new.htm\r\nContent-Length: 0\r\n\r\n", response);
+    check(ok && response.status_code == 302 && response.location == "/new.htm",
+          "3xx Location redirect");
+
+    int server = socket(AF_INET, SOCK_STREAM, 0);
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_port = 0;
+    bool network_ok = server >= 0 && bind(server, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+                      listen(server, 1) == 0;
+    socklen_t address_length = sizeof(address);
+    if (network_ok) getsockname(server, reinterpret_cast<sockaddr*>(&address), &address_length);
+    pid_t child = network_ok ? fork() : -1;
+    if (child == 0) {
+        int client = accept(server, nullptr, nullptr);
+        char request[2048]{};
+        const ssize_t count = recv(client, request, sizeof(request) - 1, 0);
+        const std::string request_text(request, count > 0 ? count : 0);
+        const bool request_ok = request_text.find("GET /index.htm HTTP/1.1\r\n") != std::string::npos &&
+                                request_text.find("Host: 127.0.0.1:") != std::string::npos &&
+                                request_text.find("Connection: close\r\n") != std::string::npos;
+        const char* reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        send(client, reply, std::strlen(reply), 0);
+        close(client); close(server);
+        _exit(request_ok ? 0 : 1);
+    }
+    if (child > 0) {
+        Url local_url;
+        local_url.scheme = "http"; local_url.host = "127.0.0.1";
+        local_url.port = ntohs(address.sin_port); local_url.path = "/index.htm";
+        int client = send_get_request(local_url, error);
+        HttpResponse network_response;
+        bool request_result = client >= 0 && receive_http_response(client, network_response, error);
+        close_http_socket(client); close(server);
+        int status = 0; waitpid(child, &status, 0);
+        check(request_result && network_response.body == "ok" && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+              "DNS/TCP/GET request");
+    } else {
+        if (server >= 0) close(server);
+        std::cout << "SKIP: DNS/TCP/GET request (無法建立本機測試 socket)\n";
+    }
+
+    std::cout << "通過: " << (10 - failures) << "，失敗: " << failures << "\n";
+    return failures == 0 ? 0 : 1;
+}
+CPP
+
+c++ -std=c++17 -Wall -Wextra -pedantic -I. \
+    "$TEST_DIR/test_step3.cpp" url.cpp http.cpp downloader.cpp -o "$TEST_DIR/test_step3"
+"$TEST_DIR/test_step3"

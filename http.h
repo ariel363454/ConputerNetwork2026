@@ -1,0 +1,32 @@
+#ifndef HTTP_H
+#define HTTP_H
+
+#include "url.h"
+#include <cstddef>
+#include <string>
+#include <utility>
+#include <vector>
+
+struct HttpResponse {
+    std::string status_line;
+    std::string version;
+    int status_code = 0;
+    std::string reason_phrase;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::string body;
+    std::string location;
+    std::string raw_data;
+    std::size_t body_start = 0;
+};
+
+// 建立 TCP 連線並送出一個 HTTP/1.1 GET request。
+// 成功時回傳已送出 request 的 socket；呼叫端必須用 close_http_socket() 關閉。
+int send_get_request(const Url& url, std::string& error_message);
+
+// 讀取 Connection: close 的完整 response，並解析 status line、headers 與 body 起點。
+bool receive_http_response(int socket_fd, HttpResponse& response,
+                           std::string& error_message);
+
+void close_http_socket(int socket_fd);
+
+#endif

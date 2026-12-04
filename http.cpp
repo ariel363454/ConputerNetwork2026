@@ -1,0 +1,290 @@
+#include "http.h"
+
+#include <cerrno>
+#include <cstring>
+#include <netdb.h>
+#include <sstream>
+#include <stdexcept>
+#include <algorithm>
+#include <cctype>
+#include <sys/socket.h>
+#include <unistd.h>
+
+using namespace std;
+
+namespace {
+
+bool send_all(int socket_fd, const string& request, string& error_message) {
+    size_t sent = 0;
+    while (sent < request.size()) {
+        const ssize_t count = send(socket_fd, request.data() + sent,
+                                   request.size() - sent, 0);
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            error_message = string("send 失敗: ") + strerror(errno);
+            return false;
+        }
+        if (count == 0) {
+            error_message = "send 未傳送任何資料。";
+            return false;
+        }
+        sent += static_cast<size_t>(count);
+    }
+    return true;
+}
+
+string host_header(const Url& url) {
+    if (url.port == 80) {
+        return url.host;
+    }
+    return url.host + ":" + to_string(url.port);
+}
+
+}
+
+int send_get_request(const Url& url, string& error_message) {
+    error_message.clear();
+    if (url.scheme != "http") {
+        error_message = "HTTP socket 模組只接受 http URL。";
+        return -1;
+    }
+    if (url.host.empty()) {
+        error_message = "host 不可為空。";
+        return -1;
+    }
+
+    const string port_text = to_string(url.port);
+    addrinfo hints{};
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+
+    addrinfo* addresses = nullptr;
+    const int lookup_result = getaddrinfo(url.host.c_str(), port_text.c_str(),
+                                          &hints, &addresses);
+    if (lookup_result != 0) {
+        error_message = string("DNS 解析失敗: ") + gai_strerror(lookup_result);
+        return -1;
+    }
+
+    int socket_fd = -1;
+    string last_error;
+    for (addrinfo* address = addresses; address != nullptr; address = address->ai_next) {
+        socket_fd = socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (socket_fd < 0) {
+            last_error = strerror(errno);
+            continue;
+        }
+        if (connect(socket_fd, address->ai_addr, address->ai_addrlen) == 0) {
+            break;
+        }
+        last_error = strerror(errno);
+        close(socket_fd);
+        socket_fd = -1;
+    }
+    freeaddrinfo(addresses);
+
+    if (socket_fd < 0) {
+        error_message = "TCP 連線失敗";
+        if (!last_error.empty()) {
+            error_message += ": " + last_error;
+        }
+        return -1;
+    }
+
+    const string request = "GET " + (url.path.empty() ? "/" : url.path) +
+                           " HTTP/1.1\r\n" +
+                           "Host: " + host_header(url) + "\r\n" +
+                           "Connection: close\r\n" +
+                           "\r\n";
+    if (!send_all(socket_fd, request, error_message)) {
+        close(socket_fd);
+        return -1;
+    }
+    return socket_fd;
+}
+
+void close_http_socket(int socket_fd) {
+    if (socket_fd >= 0) {
+        close(socket_fd);
+    }
+}
+
+
+namespace {
+
+string trim_header_value(const string& value) {
+    const string whitespace = " \t";
+    const string::size_type first = value.find_first_not_of(whitespace);
+    if (first == string::npos) return "";
+    const string::size_type last = value.find_last_not_of(whitespace);
+    return value.substr(first, last - first + 1);
+}
+
+string lowercase(string value) {
+    transform(value.begin(), value.end(), value.begin(),
+              [](unsigned char c) { return static_cast<char>(tolower(c)); });
+    return value;
+}
+
+const string* find_header(const HttpResponse& response, const string& name) {
+    const string wanted = lowercase(name);
+    for (const auto& header : response.headers) {
+        if (lowercase(header.first) == wanted) return &header.second;
+    }
+    return nullptr;
+}
+
+bool decode_chunked(const string& encoded, string& body, string& error_message) {
+    size_t position = 0;
+    body.clear();
+    while (true) {
+        const size_t line_end = encoded.find("\r\n", position);
+        if (line_end == string::npos) {
+            error_message = "chunked body 缺少 chunk size。";
+            return false;
+        }
+        string size_text = encoded.substr(position, line_end - position);
+        const size_t extension = size_text.find(';');
+        if (extension != string::npos) size_text.erase(extension);
+        size_text = trim_header_value(size_text);
+        if (size_text.empty()) {
+            error_message = "chunk size 無效。";
+            return false;
+        }
+        size_t chunk_size = 0;
+        try {
+            chunk_size = stoul(size_text, nullptr, 16);
+        } catch (...) {
+            error_message = "chunk size 不是有效十六進位數字。";
+            return false;
+        }
+        position = line_end + 2;
+        if (encoded.size() - position < chunk_size + 2 ||
+            encoded.compare(position + chunk_size, 2, "\r\n") != 0) {
+            error_message = "chunked body 長度或結尾無效。";
+            return false;
+        }
+        body.append(encoded, position, chunk_size);
+        position += chunk_size + 2;
+        if (chunk_size == 0) return true;
+    }
+}
+
+bool parse_status_line(const string& line, HttpResponse& response,
+                      string& error_message) {
+    istringstream stream(line);
+    stream >> response.version >> response.status_code;
+    if (response.version.empty() || response.status_code < 100 ||
+        response.status_code > 999) {
+        error_message = "HTTP status line 格式無效。";
+        return false;
+    }
+    if (response.version.compare(0, 5, "HTTP/") != 0) {
+        error_message = "不支援的 HTTP version。";
+        return false;
+    }
+    const string::size_type reason_start = line.find(' ');
+    if (reason_start != string::npos) {
+        const string::size_type second_space = line.find(' ', reason_start + 1);
+        if (second_space != string::npos) {
+            response.reason_phrase = line.substr(second_space + 1);
+        }
+    }
+    return true;
+}
+
+}
+
+bool receive_http_response(int socket_fd, HttpResponse& response,
+                           string& error_message) {
+    response = HttpResponse{};
+    error_message.clear();
+    if (socket_fd < 0) {
+        error_message = "socket 無效。";
+        return false;
+    }
+
+    char buffer[4096];
+    while (true) {
+        const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            error_message = string("recv 失敗: ") + strerror(errno);
+            return false;
+        }
+        if (count == 0) break;
+        response.raw_data.append(buffer, static_cast<size_t>(count));
+    }
+
+    const string::size_type header_end = response.raw_data.find("\r\n\r\n");
+    if (header_end == string::npos) {
+        error_message = "HTTP response 缺少 header 結束標記。";
+        return false;
+    }
+    response.body_start = header_end + 4;
+
+    const string header_block = response.raw_data.substr(0, header_end);
+    string::size_type line_start = 0;
+    const string::size_type first_line_end = header_block.find("\r\n");
+    if (first_line_end == string::npos) {
+        error_message = "HTTP response 缺少 status line。";
+        return false;
+    }
+    response.status_line = header_block.substr(0, first_line_end);
+    if (!parse_status_line(response.status_line, response, error_message)) {
+        return false;
+    }
+
+    line_start = first_line_end + 2;
+    while (line_start < header_block.size()) {
+        const string::size_type line_end = header_block.find("\r\n", line_start);
+        const string::size_type end = line_end == string::npos ? header_block.size() : line_end;
+        const string line = header_block.substr(line_start, end - line_start);
+        if (line.empty()) break;
+        const string::size_type colon = line.find(':');
+        if (colon == string::npos || colon == 0) {
+            error_message = "HTTP header 格式無效。";
+            return false;
+        }
+        response.headers.emplace_back(line.substr(0, colon),
+                                     trim_header_value(line.substr(colon + 1)));
+        if (line_end == string::npos) break;
+        line_start = line_end + 2;
+    }
+
+    const string encoded_body = response.raw_data.substr(response.body_start);
+    const string* transfer_encoding = find_header(response, "Transfer-Encoding");
+    if (transfer_encoding != nullptr &&
+        lowercase(*transfer_encoding).find("chunked") != string::npos) {
+        if (!decode_chunked(encoded_body, response.body, error_message)) return false;
+    } else {
+        const string* content_length = find_header(response, "Content-Length");
+        if (content_length != nullptr) {
+            size_t length = 0;
+            try {
+                size_t parsed = 0;
+                length = stoull(trim_header_value(*content_length), &parsed);
+                if (parsed != trim_header_value(*content_length).size()) throw invalid_argument("length");
+            } catch (...) {
+                error_message = "Content-Length 格式無效。";
+                return false;
+            }
+            if (encoded_body.size() < length) {
+                error_message = "response body 短於 Content-Length。";
+                return false;
+            }
+            response.body.assign(encoded_body, 0, length);
+        } else {
+            response.body = encoded_body;
+        }
+    }
+
+    if (response.status_code >= 300 && response.status_code < 400) {
+        const string* location = find_header(response, "Location");
+        if (location != nullptr) response.location = *location;
+    }
+    return true;
+}

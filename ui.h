@@ -3,10 +3,13 @@
 
 #include <string>
 
+#include "url.h"
+
 struct CommandLineOptions {
     std::string url;
     std::string output_directory;
     bool show_help = false;
+    Url parsed_url;
 };
 
 bool parse_command_line(int argc, char* argv[], CommandLineOptions& options);

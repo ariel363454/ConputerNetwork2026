@@ -62,8 +62,9 @@ bool parse_command_line(int argc, char* argv[], CommandLineOptions& options) {
     options.url = argv[1];
     options.output_directory = argv[2];
 
-    if (!is_http_url(options.url)) {
-        cerr << "錯誤: URL 格式無效；目前只接受含主機名稱的 http:// URL。\n";
+    string url_error;
+    if (!parse_url(options.url, options.parsed_url, url_error)) {
+        cerr << "錯誤: URL 格式無效；" << url_error << "\n";
         return false;
     }
 
@@ -95,8 +96,9 @@ bool read_interactive_options(CommandLineOptions& options) {
 
     cout << "目前沒有可設定的選項。\n";
 
-    if (!is_http_url(options.url)) {
-        cerr << "錯誤: URL 格式無效；目前只接受含主機名稱的 http:// URL。\n";
+    string url_error;
+    if (!parse_url(options.url, options.parsed_url, url_error)) {
+        cerr << "錯誤: URL 格式無效；" << url_error << "\n";
         return false;
     }
 

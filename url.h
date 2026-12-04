@@ -3,6 +3,16 @@
 
 #include <string>
 
-bool is_http_url(const std::string& url);
+struct Url {
+    std::string scheme;
+    std::string host;
+    int port = 80;
+    std::string path = "/";
+};
+
+bool parse_url(const std::string& text, Url& result, std::string& error_message);
+bool is_http_url(const std::string& text);
+bool resolve_url(const Url& base, const std::string& reference, Url& result,
+                std::string& error_message);
 
 #endif
