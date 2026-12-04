@@ -1,0 +1,98 @@
+#!/bin/sh
+set -u
+
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/downloader_step5.XXXXXX")
+trap 'rm -rf "$TEST_DIR"' EXIT
+
+cat > "$TEST_DIR/test_step5.cpp" <<'CPP'
+#include "html_parser.h"
+#include "state.h"
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <vector>
+
+int failures = 0;
+void check(bool ok, const char* name) {
+    std::cout << (ok ? "PASS: " : "FAIL: ") << name << "\n";
+    if (!ok) ++failures;
+}
+
+Url make_url(const std::string& host, const std::string& path) {
+    Url url;
+    url.scheme = "http";
+    url.host = host;
+    url.port = 80;
+    url.path = path;
+    return url;
+}
+
+int main() {
+    const std::string html =
+        R"(<A HREF="one.htm"><img SRC='images/a.png'>)"
+        R"(<script src=app.js></script><a href=two.htm>)";
+    std::vector<std::string> links;
+    extract_html_links(html, links);
+    check(links.size() == 4 && links[0] == "one.htm" &&
+          links[1] == "images/a.png" && links[2] == "app.js" &&
+          links[3] == "two.htm", "HTML href/src 大小寫與引號變化");
+
+    const Url start = make_url("example.com", "/index.htm");
+    const Url first = make_url("example.com", "/one.htm");
+    const Url second = make_url("example.com", "/two.htm");
+    DownloadQueue queue;
+    check(queue.add_start_url(start) && queue.size() == 1,
+          "起始頁加入佇列且 depth=0");
+    DownloadTask root = queue.pop();
+    check(root.depth == 0, "起始頁 depth=0");
+    check(!queue.add_link(first, start, root.depth, 0, false) && queue.size() == 0,
+          "深度 0 不加入子連結");
+    check(queue.add_link(first, start, root.depth, 1, false) && queue.size() == 1,
+          "深度 1 加入第一層");
+    DownloadTask first_task = queue.pop();
+    check(first_task.depth == 1, "第一層 depth=1");
+    check(queue.add_link(second, start, first_task.depth, 2, false) && queue.size() == 1,
+          "深度 2 加入第二層");
+    check(!queue.add_link(first, start, first_task.depth, 2, false),
+          "重複 URL 不重複加入");
+    queue.pop();
+    check(!queue.add_link(start, start, 1, 2, false),
+          "循環 URL 不會重新加入");
+
+    const Url external = make_url("other.example", "/outside.htm");
+    DownloadQueue blocked;
+    blocked.add_start_url(start);
+    check(!blocked.add_link(external, start, 0, 1, false),
+          "外部 host 關閉時拒絕");
+    DownloadQueue allowed;
+    allowed.add_start_url(start);
+    check(allowed.add_link(external, start, 0, 1, true),
+          "外部 host 開啟時允許");
+
+    std::string rewritten;
+    std::string error;
+    const std::filesystem::path current = "output/dir/index.htm";
+    check(rewrite_html_links(
+              R"(<img src="/images/a.png"><a href="../docs/a.htm">doc</a><a href="http://other.example/x">ext</a>)",
+              make_url("example.com", "/dir/index.htm"), current, "output", false,
+              rewritten, error) &&
+          rewritten.find("../images/a.png") != std::string::npos &&
+          rewritten.find("../docs/a.htm") != std::string::npos &&
+          rewritten.find("http://other.example/x") != std::string::npos,
+          "HTML 連結改寫成本機相對路徑");
+
+    std::cout << "通過: " << (12 - failures) << "，失敗: " << failures << "\n";
+    return failures == 0 ? 0 : 1;
+}
+CPP
+
+if c++ -std=c++17 -Wall -Wextra -pedantic -I. \
+    "$TEST_DIR/test_step5.cpp" html_parser.cpp downloader.cpp http.cpp url.cpp state.cpp \
+    -o "$TEST_DIR/test_step5" >"$TEST_DIR/compile.log" 2>&1; then
+    "$TEST_DIR/test_step5"
+else
+    cat "$TEST_DIR/compile.log"
+    exit 1
+fi
+
+echo "注意: 此測試不連外網；完整下載數量與瀏覽器離線 E2E 需使用實際網站另行驗證。"

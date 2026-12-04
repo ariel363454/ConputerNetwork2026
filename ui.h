@@ -9,6 +9,8 @@ struct CommandLineOptions {
     std::string url;
     std::string output_directory;
     bool show_help = false;
+    bool allow_external = false;
+    std::size_t max_depth = 0;
     Url parsed_url;
 };
 

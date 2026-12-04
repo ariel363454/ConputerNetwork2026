@@ -1,0 +1,118 @@
+#!/bin/sh
+set -u
+
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/downloader_step6.XXXXXX")
+trap 'rm -rf "$TEST_DIR"' EXIT
+PASS=0
+FAIL=0
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+
+if c++ -std=c++17 -pthread -Wall -Wextra -pedantic \
+    main.cpp ui.cpp url.cpp http.cpp downloader.cpp html_parser.cpp state.cpp \
+    -o "$TEST_DIR/downloader" >"$TEST_DIR/compile.log" 2>&1; then
+    pass "完整編譯"
+else
+    cat "$TEST_DIR/compile.log"
+    fail "完整編譯"
+    exit 1
+fi
+
+if grep -Fq 'display_thread' downloader.cpp && \
+   grep -Fq 'cout <<' downloader.cpp && \
+   grep -Fq '[總計]' downloader.cpp && \
+   grep -Fq 'downloaded_files' downloader.cpp && \
+   grep -Fq 'downloaded_bytes' downloader.cpp; then
+    pass "獨立顯示執行緒與全域統計"
+else
+    fail "獨立顯示執行緒與全域統計"
+fi
+
+cat > "$TEST_DIR/test_progress.cpp" <<'CPP'
+#include "http.h"
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <fstream>
+#include <iostream>
+#include <string>
+#include <vector>
+
+int failures = 0;
+void check(bool ok, const char* name) {
+    std::cout << (ok ? "PASS: " : "FAIL: ") << name << "\n";
+    if (!ok) ++failures;
+}
+
+bool run_response(const std::string& header, const std::string& body,
+                  const std::string& path, std::vector<std::size_t>& totals,
+                  std::vector<std::size_t>& currents) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return false;
+    const pid_t child = fork();
+    if (child == 0) {
+        close(sockets[0]);
+        send(sockets[1], header.data(), header.size(), 0);
+        for (size_t i = 0; i < body.size(); i += 4096) {
+            const size_t n = std::min<size_t>(4096, body.size() - i);
+            send(sockets[1], body.data() + i, n, 0);
+        }
+        close(sockets[1]);
+        _exit(0);
+    }
+    close(sockets[1]);
+    std::ofstream output(path, std::ios::binary);
+    HttpResponse response;
+    std::string error;
+    const bool ok = receive_http_response_to_stream(
+        sockets[0], response, output, error,
+        [&](std::size_t current, std::size_t total) {
+            currents.push_back(current); totals.push_back(total);
+        });
+    output.close(); close(sockets[0]);
+    int status = 0; waitpid(child, &status, 0);
+    return ok && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    const std::string path = argv[1];
+    const std::string body(1024 * 1024, 'x');
+    std::vector<std::size_t> totals, currents;
+    const bool known_ok = run_response(
+        "HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n",
+        body, path, totals, currents);
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
+    check(known_ok && input.tellg() == 1048576, "大檔案串流寫入與實際大小");
+    bool monotonic = currents.size() > 2 && totals.back() == 1048576;
+    for (size_t i = 1; i < currents.size(); ++i) monotonic &= currents[i] >= currents[i - 1];
+    check(monotonic, "已下載大小與 Content-Length 進度可單調更新");
+
+    totals.clear(); currents.clear();
+    const std::string chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                                "5\r\nhello\r\n0\r\n\r\n";
+    const bool unknown_ok = run_response(chunked, "", path, totals, currents);
+    bool unknown = unknown_ok && !totals.empty();
+    for (size_t total : totals) unknown &= total == 0;
+    check(unknown, "chunked 未知大小顯示 -- 所需 total=0");
+
+    std::cout << "通過: " << (3 - failures) << "，失敗: " << failures << "\n";
+    return failures == 0 ? 0 : 1;
+}
+CPP
+
+if c++ -std=c++17 -pthread -Wall -Wextra -pedantic -I. \
+    "$TEST_DIR/test_progress.cpp" http.cpp url.cpp -o "$TEST_DIR/test_progress" \
+    >"$TEST_DIR/harness.log" 2>&1; then
+    if "$TEST_DIR/test_progress" "$TEST_DIR/large.bin"; then
+        PASS=$((PASS + 3))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+else
+    cat "$TEST_DIR/harness.log"
+    fail "進度測試編譯"
+fi
+
+echo "總計通過: ${PASS}，失敗: ${FAIL}"
+[ "$FAIL" -eq 0 ]

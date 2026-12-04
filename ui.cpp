@@ -4,6 +4,8 @@
 #include "url.h"
 #include <filesystem>
 #include <iostream>
+#include <limits>
+#include <stdexcept>
 
 using namespace std;
 namespace fs = std::filesystem;
@@ -12,7 +14,9 @@ void print_usage(const char* program) {
     cerr << "用法: " << program << " <URL> <輸出目錄> [選項]\n"
          << "\n"
          << "目前支援的選項:\n"
-         << "  -h, --help    顯示這段說明\n";
+         << "  -h, --help       顯示這段說明\n"
+         << "  --allow-external 允許下載不同 host 的連結\n"
+         << "  --depth N        遞迴下載最大深度（預設 0）\n";
 }
 
 bool validate_output_directory(const string& path) {
@@ -73,10 +77,25 @@ bool parse_command_line(int argc, char* argv[], CommandLineOptions& options) {
         return false;
     }
 
-    if (argc > 3) {
-        cerr << "錯誤: 尚未支援選項: " << argv[3] << "\n";
-        print_usage(argv[0]);
-        return false;
+    for (int index = 3; index < argc; ++index) {
+        if (string(argv[index]) == "--allow-external") {
+            options.allow_external = true;
+        } else if (string(argv[index]) == "--depth" && index + 1 < argc) {
+            try {
+                const string value = argv[++index];
+                size_t parsed = 0;
+                const unsigned long long depth = stoull(value, &parsed);
+                if (parsed != value.size() || depth > numeric_limits<size_t>::max()) throw invalid_argument("depth");
+                options.max_depth = static_cast<size_t>(depth);
+            } catch (...) {
+                cerr << "錯誤: depth 必須是非負整數。\n";
+                return false;
+            }
+        } else {
+            cerr << "錯誤: 尚未支援選項: " << argv[index] << "\n";
+            print_usage(argv[0]);
+            return false;
+        }
     }
 
     return true;
@@ -95,7 +114,17 @@ bool read_interactive_options(CommandLineOptions& options) {
         return false;
     }
 
-    cout << "目前沒有可設定的選項。\n";
+    cout << "是否下載外部網站？(y/N): ";
+    string answer;
+    getline(cin, answer);
+    options.allow_external = answer == "y" || answer == "Y";
+    cout << "請輸入最大遞迴深度（預設 0）: ";
+    string depth_text;
+    getline(cin, depth_text);
+    if (!depth_text.empty()) {
+        try { options.max_depth = stoull(depth_text); }
+        catch (...) { cerr << "錯誤: depth 必須是非負整數。\n"; return false; }
+    }
 
     string url_error;
     if (!parse_url(options.url, options.parsed_url, url_error)) {
@@ -124,13 +153,12 @@ int run_program(int argc, char* argv[]) {
         return 0;
     }
     print_options(options);
-    fs::path saved_path;
     string download_error;
-    if (!download_page(options.parsed_url, options.output_directory,
-                       saved_path, download_error)) {
+    if (!download_site(options.parsed_url, options.output_directory,
+                       options.max_depth, options.allow_external, download_error)) {
         cerr << "錯誤: " << download_error << "\n";
         return 1;
     }
-    cout << "已儲存: " << saved_path.string() << "\n";
+    cout << "下載完成。\n";
     return 0;
 }

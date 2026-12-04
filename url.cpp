@@ -97,6 +97,18 @@ bool is_http_url(const string& text) {
     return parse_url(text, unused, error_message);
 }
 
+bool is_same_host(const Url& first, const Url& second) {
+    if (first.host.size() != second.host.size()) return false;
+    for (size_t index = 0; index < first.host.size(); ++index) {
+        const char left = first.host[index];
+        const char right = second.host[index];
+        const char left_lower = left >= 'A' && left <= 'Z' ? left - 'A' + 'a' : left;
+        const char right_lower = right >= 'A' && right <= 'Z' ? right - 'A' + 'a' : right;
+        if (left_lower != right_lower) return false;
+    }
+    return true;
+}
+
 
 namespace {
 

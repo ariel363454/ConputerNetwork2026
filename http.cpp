@@ -334,7 +334,8 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
 }
 
 bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
-                                     ostream& output, string& error_message) {
+                                     ostream& output, string& error_message,
+                                     ProgressCallback progress) {
     response = HttpResponse{};
     error_message.clear();
     if (socket_fd < 0) {
@@ -392,9 +393,20 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
 
     const string* transfer_encoding = find_header(response, "Transfer-Encoding");
     const string* content_length = find_header(response, "Content-Length");
+    size_t total_length = 0;
+    if (content_length != nullptr) {
+        try { total_length = stoull(trim_header_value(*content_length)); }
+        catch (...) { error_message = "Content-Length 格式無效。"; return false; }
+    }
+    size_t written_total = 0;
+    if (progress) progress(0, total_length);
     string body_data = pending.substr(header_end + 4);
     auto write_data = [&](const char* data, size_t size) {
         output.write(data, static_cast<streamsize>(size));
+        if (output) {
+            written_total += size;
+            if (progress) progress(written_total, total_length);
+        }
         return static_cast<bool>(output);
     };
     if (transfer_encoding != nullptr && lowercase(*transfer_encoding).find("chunked") != string::npos) {

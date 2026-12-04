@@ -3,6 +3,7 @@
 
 #include "url.h"
 #include <cstddef>
+#include <functional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -20,6 +21,8 @@ struct HttpResponse {
     std::size_t body_start = 0;
 };
 
+using ProgressCallback = std::function<void(std::size_t, std::size_t)>;
+
 // 建立 TCP 連線並送出一個 HTTP/1.1 GET request。
 // 成功時回傳已送出 request 的 socket；呼叫端必須用 close_http_socket() 關閉。
 int send_get_request(const Url& url, std::string& error_message);
@@ -30,7 +33,8 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
 
 bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
                                      std::ostream& output,
-                                     std::string& error_message);
+                                     std::string& error_message,
+                                     ProgressCallback progress = {});
 
 void close_http_socket(int socket_fd);
 
