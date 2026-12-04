@@ -4,6 +4,7 @@
 
 namespace {
 
+// 將字串轉為全小寫（供 URL 去重鍵與設定欄位正規化使用）。
 std::string lowercase(const std::string& text) {
     std::string result = text;
     for (char& character : result) {
@@ -55,24 +56,29 @@ bool DownloadQueue::add_link(const Url& url, const Url& start_url,
     return add_link(url, depth, max_depth);
 }
 
+// 回傳待下載佇列是否為空。
 bool DownloadQueue::empty() const {
     return tasks_.empty();
 }
 
+// 依 FIFO 順序（廣度優先）取出下一個待下載工作。
 DownloadTask DownloadQueue::pop() {
     DownloadTask task = tasks_.front();
     tasks_.pop_front();
     return task;
 }
 
+// 回傳目前佇列中等待下載的工作數。
 std::size_t DownloadQueue::size() const {
     return tasks_.size();
 }
 
+// 複製回傳所有尚未開始的工作清單（停止寫入進度檔用）。
 std::vector<DownloadTask> DownloadQueue::pending_tasks() const {
     return std::vector<DownloadTask>(tasks_.begin(), tasks_.end());
 }
 
+// 續傳還原用：直接以原深度將未完成工作放回佇列並加入去重集合。
 bool DownloadQueue::add_task(const DownloadTask& task) {
     if (!scheduled_urls_.insert(url_key(task.url)).second) {
         return false;
@@ -81,6 +87,7 @@ bool DownloadQueue::add_task(const DownloadTask& task) {
     return true;
 }
 
+// 續傳還原用：標記已完成或已略過的 URL，避免重複抓取。
 void DownloadQueue::mark_done(const Url& url) {
     scheduled_urls_.insert(url_key(url));
 }
@@ -100,6 +107,7 @@ std::string url_to_string(const Url& url) {
     return text;
 }
 
+// 回傳指定輸出目錄下的進度檔路徑（.downloader_progress）。
 std::filesystem::path progress_file_path(const std::filesystem::path& output_directory) {
     return output_directory / ".downloader_progress";
 }

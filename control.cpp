@@ -20,6 +20,7 @@ atomic<bool> stop_flag{false};       // 是否已要求停止下載
 atomic<bool> listener_running{false};// 輸入執行緒是否應繼續執行
 thread listener_thread;
 
+// 將輸入指令轉為小寫，方便不分大小寫比對 q / quit / stop。
 string lowercase(string text) {
     for (char& character : text) {
         if (character >= 'A' && character <= 'Z') {
@@ -75,18 +76,22 @@ void listen_for_stop_command() {
 
 }
 
+// 設定停止旗標，通知下載與網路等待迴圈安全中斷。
 void request_stop() {
     stop_flag.store(true);
 }
 
+// 查詢是否已收到停止請求。
 bool stop_requested() {
     return stop_flag.load();
 }
 
+// 清除停止旗標（開始新下載前呼叫）。
 void reset_stop() {
     stop_flag.store(false);
 }
 
+// 啟動背景輸入監聽執行緒。
 void start_stop_listener() {
     stop_stop_listener();  // 避免重複啟動
     reset_stop();
@@ -94,6 +99,7 @@ void start_stop_listener() {
     listener_thread = thread(listen_for_stop_command);
 }
 
+// 通知輸入監聽執行緒結束並等待 join 完成。
 void stop_stop_listener() {
     listener_running.store(false);
     if (listener_thread.joinable()) {

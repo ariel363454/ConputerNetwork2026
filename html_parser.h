@@ -10,6 +10,7 @@
 void extract_html_links(const std::string& html,
                         std::vector<std::string>& links);
 
+// 將 HTML 內的 href / src 連結改寫為本機相對路徑；only_existing 為 true 時，未成功下載的連結以原始網址取代。
 bool rewrite_html_links(const std::string& html, const Url& current_url,
                         const std::filesystem::path& current_local_path,
                         const std::filesystem::path& output_directory,

@@ -339,6 +339,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             error_message = STOP_MESSAGE;
             return PageResult::Stopped;
         }
+        // 步驟 1：建立 TCP 連線並送出 HTTP GET 請求，開啟本執行緒獨立暫存檔準備邊收邊寫。
         fs::path display_path;
         url_to_local_path(current_url, output_directory, display_path, error_message, start_url);
         const auto start_time = chrono::steady_clock::now();
@@ -356,7 +357,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return PageResult::Failed;
         }
 
-        // 在收到 HTTP header 後、尚未讀取 body 前判斷類型與 Content-Length 大小限制。
+        // 步驟 2：在收到 HTTP header 後、尚未讀取 body 前判斷類型與 Content-Length 大小限制。
         bool skipped_by_header = false;
         string skip_reason;
         bool should_save_file = true;
@@ -402,6 +403,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return false;
         };
 
+        // 步驟 3：串流接收 body（若由 download_site 呼叫則共用外層 display_thread，單檔呼叫則自建顯示執行緒）。
         HttpResponse response;
         bool received = false;
         bool exceeded_max_bytes = false;
@@ -451,6 +453,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return stop_requested() ? PageResult::Stopped : PageResult::Failed;
         }
 
+        // 步驟 4：處理 3xx 重新導向（最多追蹤 max_redirects 次，防止無限重導向迴圈）。
         if (response.status_code >= 300 && response.status_code < 400) {
             if (response.location.empty()) {
                 error_message = "重新導向 response 缺少 Location。";
@@ -472,6 +475,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             continue;
         }
 
+        // 步驟 5：非 2xx 回應（如 404 / 500）刪除暫存檔並判定下載失敗。
         if (response.status_code < 200 || response.status_code >= 300) {
             error_message = "HTTP 回應狀態碼: " + to_string(response.status_code);
             remove_quietly(temporary_path);
@@ -515,6 +519,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return PageResult::TraversedOnly;
         }
 
+        // 步驟 6：針對 HTML 頁面擷取子連結（獨立呼叫時順帶改寫連結；全站下載則延後至完成後統一改寫）。
         if (is_html) {
             ifstream input(temporary_path, ios::binary);
             string html((istreambuf_iterator<char>(input)), {});
@@ -764,6 +769,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                     ++active_workers;
                 }
 
+                // 更新本 worker 的進度槽位，供共用 display_thread 每 150ms 刷新顯示。
                 fs::path display_path;
                 string path_error;
                 url_to_local_path(task.url, output_directory, display_path, path_error, &start_url);
@@ -805,6 +811,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                 size_t files_snapshot = 0;
                 size_t failed_snapshot = 0;
                 uintmax_t bytes_snapshot = 0;
+                // 短暫取得 state_mutex 彙整本次下載結果、加入新發現的子連結並更新全域統計。
                 {
                     lock_guard<mutex> lock(state_mutex);
                     if (result == PageResult::Stopped) {
@@ -860,6 +867,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                 }
                 state_cv.notify_all();
 
+                // 釋放 state_mutex 後再拿 display_mutex 輸出結果，確保兩把鎖永不巢狀避免死鎖。
                 if (result == PageResult::Failed && task.depth > 0) {
                     lock_guard<mutex> lock(display_mutex);
                     if (progress_line_dirty) {
