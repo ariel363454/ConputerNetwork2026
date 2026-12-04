@@ -22,7 +22,7 @@ pass() {
     PASS=$((PASS + 1))
 }
 
-if ! c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp http.cpp downloader.cpp -o "$TEST_BIN" \
+if ! c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp http.cpp downloader.cpp html_parser.cpp state.cpp control.cpp -o "$TEST_BIN" \
     >"$TEST_DIR/compile.out" 2>&1; then
     cat "$TEST_DIR/compile.out"
     echo "FAIL: 編譯"

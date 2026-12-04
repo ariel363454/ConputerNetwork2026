@@ -1,6 +1,8 @@
 #include "ui.h"
 
+#include "control.h"
 #include "downloader.h"
+#include "state.h"
 #include "url.h"
 #include <filesystem>
 #include <iostream>
@@ -140,6 +142,42 @@ void print_options(const CommandLineOptions& options) {
          << "輸出目錄: " << options.output_directory << "\n";
 }
 
+namespace {
+
+enum class ResumeChoice { Resume, Restart, Failed };
+
+// 詢問使用者要「繼續」或「重新下載」；輸入不合法會重問，遇到 EOF 回傳 Failed。
+ResumeChoice ask_resume_choice() {
+    while (true) {
+        cout << "請選擇：[1] 繼續下載（跳過已完成） / [2] 重新下載（刪除已完成檔案後從頭）: ";
+        string answer;
+        if (!getline(cin, answer)) {
+            return ResumeChoice::Failed;
+        }
+        const string whitespace = " \t\r";
+        const string::size_type first = answer.find_first_not_of(whitespace);
+        string choice;
+        if (first != string::npos) {
+            const string::size_type last = answer.find_last_not_of(whitespace);
+            choice = answer.substr(first, last - first + 1);
+            for (char& character : choice) {
+                if (character >= 'A' && character <= 'Z') {
+                    character = static_cast<char>(character - 'A' + 'a');
+                }
+            }
+        }
+        if (choice == "1" || choice == "c" || choice == "continue") {
+            return ResumeChoice::Resume;
+        }
+        if (choice == "2" || choice == "r" || choice == "restart") {
+            return ResumeChoice::Restart;
+        }
+        cerr << "請輸入 1（繼續）或 2（重新下載）。\n";
+    }
+}
+
+}
+
 int run_program(int argc, char* argv[]) {
     CommandLineOptions options;
     const bool valid = (argc == 1)
@@ -153,9 +191,65 @@ int run_program(int argc, char* argv[]) {
         return 0;
     }
     print_options(options);
+
+    // 偵測輸出目錄是否有上次停止留下的進度檔（必須在啟動停止監聽執行緒前詢問，避免爭搶 stdin）。
+    ProgressData saved_progress;
+    const ProgressData* resume_progress = nullptr;
+    error_code exists_error;
+    if (fs::exists(progress_file_path(options.output_directory), exists_error) &&
+        !exists_error) {
+        string load_error;
+        if (!load_progress(options.output_directory, saved_progress, load_error)) {
+            cerr << "警告: 舊進度檔已損毀（" << load_error
+                 << "），已刪除進度檔並將從頭下載。\n";
+            remove_progress(options.output_directory);
+        } else {
+            cout << "偵測到未完成的下載進度：\n"
+                 << "  起始 URL: " << url_to_string(saved_progress.start_url) << "\n"
+                 << "  深度: " << saved_progress.max_depth
+                 << "，外部網站: " << (saved_progress.allow_external ? "允許" : "不允許") << "\n"
+                 << "  已完成: " << saved_progress.done.size()
+                 << " 個，未完成: " << saved_progress.pending.size()
+                 << " 個，失敗: " << saved_progress.failed.size() << " 個\n";
+            const bool settings_differ =
+                url_to_string(saved_progress.start_url) != url_to_string(options.parsed_url) ||
+                saved_progress.max_depth != options.max_depth ||
+                saved_progress.allow_external != options.allow_external;
+            if (settings_differ) {
+                cout << "注意: 目前參數與進度檔不同；若選擇「繼續」，將沿用進度檔原本的設定。\n";
+            }
+
+            const ResumeChoice choice = ask_resume_choice();
+            if (choice == ResumeChoice::Failed) {
+                cerr << "錯誤: 偵測到舊進度檔，但無法讀取使用者選擇。\n";
+                return 1;
+            }
+            if (choice == ResumeChoice::Resume) {
+                options.parsed_url = saved_progress.start_url;
+                options.url = url_to_string(saved_progress.start_url);
+                options.max_depth = saved_progress.max_depth;
+                options.allow_external = saved_progress.allow_external;
+                resume_progress = &saved_progress;
+            } else {
+                const size_t deleted = delete_completed_files(options.output_directory, saved_progress);
+                remove_progress(options.output_directory);
+                cout << "已刪除上次下載的 " << deleted << " 個檔案，將從頭重新下載。\n";
+            }
+        }
+    }
+
+    cout << "（下載中輸入 q 並按 Enter 可隨時停止）\n";
     string download_error;
-    if (!download_site(options.parsed_url, options.output_directory,
-                       options.max_depth, options.allow_external, download_error)) {
+    start_stop_listener();
+    const bool downloaded = download_site(options.parsed_url, options.output_directory,
+                                          options.max_depth, options.allow_external,
+                                          download_error, resume_progress);
+    stop_stop_listener();
+    if (stop_requested()) {
+        cout << "下載已停止。\n";
+        return 0;
+    }
+    if (!downloaded) {
         cerr << "錯誤: " << download_error << "\n";
         return 1;
     }

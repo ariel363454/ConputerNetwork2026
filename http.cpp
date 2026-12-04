@@ -1,5 +1,7 @@
 #include "http.h"
 
+#include "control.h"
+
 #include <cerrno>
 #include <cstring>
 #include <netdb.h>
@@ -18,6 +20,52 @@ using namespace std;
 namespace {
 
 constexpr int IO_TIMEOUT_SECONDS = 10;
+constexpr int POLL_SLICE_MS = 200;  // 每次 poll 最多等 200ms，之後檢查停止旗標
+
+// 等待 socket 就緒（events 為 POLLIN 或 POLLOUT）。
+// 把總逾時切成 200ms 的小段，每段之間檢查停止旗標，因此不會卡在 recv / connect。
+// 回傳 1 = 就緒；0 = 逾時（errno=ETIMEDOUT）；-1 = 使用者停止（errno=ECANCELED）或 poll 錯誤。
+int wait_socket(int socket_fd, short events) {
+    int waited_ms = 0;
+    while (true) {
+        if (stop_requested()) {
+            errno = ECANCELED;
+            return -1;
+        }
+        pollfd descriptor{socket_fd, events, 0};
+        const int ready = poll(&descriptor, 1, POLL_SLICE_MS);
+        if (ready > 0) return 1;
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        waited_ms += POLL_SLICE_MS;
+        if (waited_ms >= IO_TIMEOUT_SECONDS * 1000) {
+            errno = ETIMEDOUT;
+            return 0;
+        }
+    }
+}
+
+// 可被停止的 recv：先確認 socket 有資料可讀才呼叫 recv，所以 recv 不會長時間阻塞。
+// 失敗時回傳 -1，並以 errno 區分 ECANCELED（使用者停止）、ETIMEDOUT（逾時）或其他錯誤。
+ssize_t recv_with_stop(int socket_fd, char* buffer, size_t length) {
+    while (true) {
+        if (wait_socket(socket_fd, POLLIN) <= 0) return -1;
+        const ssize_t count = recv(socket_fd, buffer, length, 0);
+        if (count < 0 && errno == EINTR) continue;
+        return count;
+    }
+}
+
+// 根據 recv_with_stop 留下的 errno 產生錯誤訊息。
+string recv_failure(const string& waiting_for) {
+    if (errno == ECANCELED) return STOP_MESSAGE;
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+        return "等待 " + waiting_for + " 逾時。";
+    }
+    return string("recv 失敗: ") + strerror(errno);
+}
 
 bool connect_with_timeout(int socket_fd, const sockaddr* address,
                           socklen_t address_length) {
@@ -29,10 +77,11 @@ bool connect_with_timeout(int socket_fd, const sockaddr* address,
         return false;
     }
     if (result < 0) {
-        pollfd descriptor{socket_fd, POLLOUT, 0};
-        if (poll(&descriptor, 1, IO_TIMEOUT_SECONDS * 1000) <= 0) {
+        // 非阻塞 connect：等待可寫代表連線完成，等待期間同樣可被停止。
+        if (wait_socket(socket_fd, POLLOUT) <= 0) {
+            const int saved_errno = errno;
             fcntl(socket_fd, F_SETFL, flags);
-            errno = ETIMEDOUT;
+            errno = saved_errno;
             return false;
         }
         int socket_error = 0;
@@ -123,9 +172,14 @@ int send_get_request(const Url& url, string& error_message) {
         last_error = strerror(errno);
         close(socket_fd);
         socket_fd = -1;
+        if (stop_requested()) break;  // 使用者已停止，不再嘗試其他位址
     }
     freeaddrinfo(addresses);
 
+    if (socket_fd < 0 && stop_requested()) {
+        error_message = STOP_MESSAGE;
+        return -1;
+    }
     if (socket_fd < 0) {
         error_message = "TCP 連線失敗";
         if (!last_error.empty()) {
@@ -249,14 +303,9 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
 
     char buffer[4096];
     while (true) {
-        const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+        const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
         if (count < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
-                error_message = "等待 HTTP response 逾時。";
-                return false;
-            }
-            error_message = string("recv 失敗: ") + strerror(errno);
+            error_message = recv_failure("HTTP response");
             return false;
         }
         if (count == 0) break;
@@ -347,14 +396,9 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
     char buffer[8192];
     string::size_type header_end = string::npos;
     while ((header_end = pending.find("\r\n\r\n")) == string::npos) {
-        const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+        const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
         if (count < 0) {
-            if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
-                error_message = "等待 HTTP header 逾時。";
-                return false;
-            }
-            error_message = string("recv 失敗: ") + strerror(errno);
+            error_message = recv_failure("HTTP header");
             return false;
         }
         if (count == 0) {
@@ -414,11 +458,9 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         size_t position = 0;
         while (true) {
             while (encoded.find("\r\n", position) == string::npos) {
-                const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
-                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-                    error_message = "等待 chunked body 逾時。"; return false;
-                }
-                if (count <= 0) { error_message = "chunked body 中途斷線。"; return false; }
+                const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
+                if (count < 0) { error_message = recv_failure("chunked body"); return false; }
+                if (count == 0) { error_message = "chunked body 中途斷線。"; return false; }
                 encoded.append(buffer, static_cast<size_t>(count));
             }
             const size_t line_end = encoded.find("\r\n", position);
@@ -431,11 +473,9 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
             catch (...) { error_message = "chunk size 無效。"; return false; }
             position = line_end + 2;
             while (encoded.size() < position + chunk_size + 2) {
-                const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
-                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-                    error_message = "等待 chunked body 逾時。"; return false;
-                }
-                if (count <= 0) { error_message = "chunked body 中途斷線。"; return false; }
+                const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
+                if (count < 0) { error_message = recv_failure("chunked body"); return false; }
+                if (count == 0) { error_message = "chunked body 中途斷線。"; return false; }
                 encoded.append(buffer, static_cast<size_t>(count));
             }
             if (!write_data(encoded.data() + position, chunk_size) ||
@@ -454,25 +494,18 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         size_t written = min(length, body_data.size());
         if (!write_data(body_data.data(), written)) { error_message = "寫入 body 失敗。"; return false; }
         while (written < length) {
-            const ssize_t count = recv(socket_fd, buffer, min(sizeof(buffer), length - written), 0);
-            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
-                error_message = "等待 response body 逾時。"; return false;
-            }
-            if (count <= 0) { error_message = "response body 中途斷線，短於 Content-Length。"; return false; }
+            const ssize_t count = recv_with_stop(socket_fd, buffer, min(sizeof(buffer), length - written));
+            if (count < 0) { error_message = recv_failure("response body"); return false; }
+            if (count == 0) { error_message = "response body 中途斷線，短於 Content-Length。"; return false; }
             if (!write_data(buffer, static_cast<size_t>(count))) { error_message = "寫入 body 失敗。"; return false; }
             written += static_cast<size_t>(count);
         }
     } else {
         if (!write_data(body_data.data(), body_data.size())) { error_message = "寫入 body 失敗。"; return false; }
         while (true) {
-            const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+            const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
             if (count < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
-                    error_message = "等待 response body 逾時。";
-                } else {
-                    error_message = string("recv 失敗: ") + strerror(errno);
-                }
+                error_message = recv_failure("response body");
                 return false;
             }
             if (count == 0) break;

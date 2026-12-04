@@ -116,5 +116,5 @@ int main() {
 CPP
 
 c++ -std=c++17 -Wall -Wextra -pedantic -I. \
-    "$TEST_DIR/test_step3.cpp" url.cpp http.cpp downloader.cpp -o "$TEST_DIR/test_step3"
+    "$TEST_DIR/test_step3.cpp" url.cpp http.cpp downloader.cpp html_parser.cpp state.cpp control.cpp -o "$TEST_DIR/test_step3"
 "$TEST_DIR/test_step3"

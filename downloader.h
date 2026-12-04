@@ -1,6 +1,7 @@
 #ifndef DOWNLOADER_H
 #define DOWNLOADER_H
 
+#include "state.h"
 #include "url.h"
 #include <filesystem>
 #include <string>
@@ -16,6 +17,7 @@ bool download_page(const Url& url, const std::filesystem::path& output_directory
 
 bool download_site(const Url& start_url, const std::filesystem::path& output_directory,
                    std::size_t max_depth, bool allow_external,
-                   std::string& error_message);
+                   std::string& error_message,
+                   const ProgressData* resume_progress = nullptr);
 
 #endif

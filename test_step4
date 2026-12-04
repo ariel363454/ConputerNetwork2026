@@ -9,7 +9,7 @@ FAIL=0
 pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
 fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
 
-if c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp http.cpp downloader.cpp html_parser.cpp state.cpp \
+if c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp http.cpp downloader.cpp html_parser.cpp state.cpp control.cpp \
     -o "$TEST_DIR/downloader" >"$TEST_DIR/compile.log" 2>&1; then
     pass "編譯"
 else
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
 CPP
 
 if c++ -std=c++17 -Wall -Wextra -pedantic -I. "$TEST_DIR/test_stream.cpp" \
-    http.cpp url.cpp -o "$TEST_DIR/test_stream" >"$TEST_DIR/harness.log" 2>&1; then
+    http.cpp url.cpp control.cpp -o "$TEST_DIR/test_stream" >"$TEST_DIR/harness.log" 2>&1; then
     if "$TEST_DIR/test_stream" "$TEST_DIR/body.bin"; then
         PASS=$((PASS + 4))
     else

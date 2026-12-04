@@ -87,7 +87,7 @@ int main() {
 CPP
 
 if c++ -std=c++17 -Wall -Wextra -pedantic -I. \
-    "$TEST_DIR/test_step5.cpp" html_parser.cpp downloader.cpp http.cpp url.cpp state.cpp \
+    "$TEST_DIR/test_step5.cpp" html_parser.cpp downloader.cpp http.cpp url.cpp state.cpp control.cpp \
     -o "$TEST_DIR/test_step5" >"$TEST_DIR/compile.log" 2>&1; then
     "$TEST_DIR/test_step5"
 else
