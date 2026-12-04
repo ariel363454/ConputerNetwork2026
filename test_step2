@@ -1,0 +1,98 @@
+#!/bin/sh
+
+set -u
+
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/downloader_step2.XXXXXX")
+TEST_BIN="$TEST_DIR/downloader_test"
+PASS=0
+FAIL=0
+
+cleanup() {
+    rm -rf "$TEST_DIR"
+}
+trap cleanup EXIT
+
+fail() {
+    echo "FAIL: $1"
+    FAIL=$((FAIL + 1))
+}
+
+pass() {
+    echo "PASS: $1"
+    PASS=$((PASS + 1))
+}
+
+if ! c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp -o "$TEST_BIN" \
+    >"$TEST_DIR/compile.out" 2>&1; then
+    cat "$TEST_DIR/compile.out"
+    echo "FAIL: 編譯"
+    exit 1
+fi
+pass "編譯"
+
+run_test() {
+    name=$1
+    expected_status=$2
+    expected_text=$3
+    shift 3
+
+    output=$($TEST_BIN "$@" 2>&1)
+    status=$?
+    if [ "$status" -eq "$expected_status" ] && printf '%s' "$output" | grep -Fq "$expected_text"; then
+        pass "$name"
+    else
+        echo "$output"
+        fail "$name (status=$status, expected=$expected_status, text=$expected_text)"
+    fi
+}
+
+run_test "有效 URL 與既有目錄" 0 "URL: http://example.com" \
+    "http://example.com" "$TEST_DIR"
+
+NEW_DIR="$TEST_DIR/new/nested"
+run_test "建立不存在的輸出目錄" 0 "輸出目錄: $NEW_DIR" \
+    "http://example.com/path" "$NEW_DIR"
+if [ -d "$NEW_DIR" ]; then
+    pass "輸出目錄確實建立"
+else
+    fail "輸出目錄確實建立"
+fi
+
+run_test "拒絕 HTTPS" 1 "URL 格式無效" \
+    "https://example.com" "$TEST_DIR"
+run_test "拒絕空主機名稱" 1 "URL 格式無效" \
+    "http:///path" "$TEST_DIR"
+run_test "拒絕含空白的 URL" 1 "URL 格式無效" \
+    "http://example.com/a b" "$TEST_DIR"
+
+FILE_PATH="$TEST_DIR/not_a_directory"
+printf '%s' "file" > "$FILE_PATH"
+run_test "拒絕把檔案當輸出目錄" 1 "輸出路徑不是目錄" \
+    "http://example.com" "$FILE_PATH"
+
+run_test "拒絕未知選項" 1 "尚未支援選項" \
+    "http://example.com" "$TEST_DIR" "--unknown"
+
+interactive_output=$(printf 'http://interactive.example/page\n%s\n' "$TEST_DIR/interactive" | \
+    "$TEST_BIN" 2>&1)
+interactive_status=$?
+if [ "$interactive_status" -eq 0 ] && \
+   printf '%s' "$interactive_output" | grep -Fq "URL: http://interactive.example/page" && \
+   [ -d "$TEST_DIR/interactive" ]; then
+    pass "互動模式與目錄建立"
+else
+    echo "$interactive_output"
+    fail "互動模式與目錄建立"
+fi
+
+help_output=$($TEST_BIN --help 2>&1)
+help_status=$?
+if [ "$help_status" -eq 0 ] && printf '%s' "$help_output" | grep -Fq "用法:"; then
+    pass "說明選項"
+else
+    echo "$help_output"
+    fail "說明選項"
+fi
+
+echo "通過: ${PASS}，失敗: ${FAIL}"
+[ "$FAIL" -eq 0 ]

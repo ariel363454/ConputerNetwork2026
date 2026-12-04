@@ -1,0 +1,125 @@
+#include "ui.h"
+
+#include "url.h"
+#include <filesystem>
+#include <iostream>
+
+using namespace std;
+namespace fs = std::filesystem;
+
+void print_usage(const char* program) {
+    cerr << "用法: " << program << " <URL> <輸出目錄> [選項]\n"
+         << "\n"
+         << "目前支援的選項:\n"
+         << "  -h, --help    顯示這段說明\n";
+}
+
+bool validate_output_directory(const string& path) {
+    if (path.empty()) {
+        cerr << "錯誤: 輸出目錄不可為空。\n";
+        return false;
+    }
+
+    error_code error;
+    const fs::path directory(path);
+    if (fs::exists(directory, error)) {
+        if (error || !fs::is_directory(directory, error)) {
+            cerr << "錯誤: 輸出路徑不是目錄: " << path << "\n";
+            return false;
+        }
+        if (error) {
+            cerr << "錯誤: 無法檢查輸出目錄: " << path << "\n";
+            return false;
+        }
+        return true;
+    }
+
+    if (error || !fs::create_directories(directory, error)) {
+        if (error) {
+            cerr << "錯誤: 無法建立輸出目錄: " << path
+                 << " (" << error.message() << ")\n";
+        } else {
+            cerr << "錯誤: 無法建立輸出目錄: " << path << "\n";
+        }
+        return false;
+    }
+    return true;
+}
+
+bool parse_command_line(int argc, char* argv[], CommandLineOptions& options) {
+    if (argc == 2 && (string(argv[1]) == "-h" || string(argv[1]) == "--help")) {
+        print_usage(argv[0]);
+        options.show_help = true;
+        return true;
+    }
+
+    if (argc < 3) {
+        cerr << "錯誤: 必須提供 URL 與輸出目錄。\n";
+        print_usage(argv[0]);
+        return false;
+    }
+
+    options.url = argv[1];
+    options.output_directory = argv[2];
+
+    if (!is_http_url(options.url)) {
+        cerr << "錯誤: URL 格式無效；目前只接受含主機名稱的 http:// URL。\n";
+        return false;
+    }
+
+    if (!validate_output_directory(options.output_directory)) {
+        return false;
+    }
+
+    if (argc > 3) {
+        cerr << "錯誤: 尚未支援選項: " << argv[3] << "\n";
+        print_usage(argv[0]);
+        return false;
+    }
+
+    return true;
+}
+
+bool read_interactive_options(CommandLineOptions& options) {
+    cout << "請輸入 URL: ";
+    if (!getline(cin, options.url) || options.url.empty()) {
+        cerr << "錯誤: URL 不可為空。\n";
+        return false;
+    }
+
+    cout << "請輸入輸出目錄: ";
+    if (!getline(cin, options.output_directory) || options.output_directory.empty()) {
+        cerr << "錯誤: 輸出目錄不可為空。\n";
+        return false;
+    }
+
+    cout << "目前沒有可設定的選項。\n";
+
+    if (!is_http_url(options.url)) {
+        cerr << "錯誤: URL 格式無效；目前只接受含主機名稱的 http:// URL。\n";
+        return false;
+    }
+
+    return validate_output_directory(options.output_directory);
+}
+
+void print_options(const CommandLineOptions& options) {
+    cout << "URL: " << options.url << "\n"
+         << "輸出目錄: " << options.output_directory << "\n";
+}
+
+int run_program(int argc, char* argv[]) {
+    CommandLineOptions options;
+    const bool valid = (argc == 1)
+        ? read_interactive_options(options)
+        : parse_command_line(argc, argv, options);
+
+    if (!valid) {
+        return 1;
+    }
+    if (options.show_help) {
+        return 0;
+    }
+    print_options(options);
+    return 0;
+}
