@@ -2,6 +2,7 @@
 #define UI_H
 
 #include <string>
+#include <vector>
 
 #include "url.h"
 
@@ -11,6 +12,10 @@ struct CommandLineOptions {
     bool show_help = false;
     bool allow_external = false;
     std::size_t max_depth = 0;
+    std::size_t max_concurrency = 1;
+    std::vector<std::string> allowed_types;
+    std::size_t min_size = 0;
+    std::size_t max_size = 0;
     Url parsed_url;
 };
 

@@ -57,7 +57,11 @@ struct ProgressData {
     Url start_url;
     std::size_t max_depth = 0;
     bool allow_external = false;
+    std::vector<std::string> allowed_types;
+    std::size_t min_size = 0;
+    std::size_t max_size = 0;
     std::vector<ProgressEntry> done;
+    std::vector<ProgressEntry> visited;  // 過濾模式下已略過或僅擷取連結的物件
     std::vector<ProgressEntry> failed;
     std::vector<ProgressEntry> pending;
 };

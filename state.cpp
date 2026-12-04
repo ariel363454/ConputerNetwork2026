@@ -113,9 +113,26 @@ bool save_progress(const std::filesystem::path& output_directory,
            << "start\t" << url_to_string(progress.start_url) << "\n"
            << "max_depth\t" << progress.max_depth << "\n"
            << "allow_external\t" << (progress.allow_external ? 1 : 0) << "\n";
+    if (!progress.allowed_types.empty()) {
+        output << "types\t";
+        for (std::size_t i = 0; i < progress.allowed_types.size(); ++i) {
+            if (i > 0) output << ',';
+            output << progress.allowed_types[i];
+        }
+        output << "\n";
+    }
+    if (progress.min_size > 0) {
+        output << "min_size\t" << progress.min_size << "\n";
+    }
+    if (progress.max_size > 0) {
+        output << "max_size\t" << progress.max_size << "\n";
+    }
     for (const ProgressEntry& entry : progress.done) {
         output << "done\t" << entry.depth << "\t" << url_to_string(entry.url)
                << "\t" << entry.local_path << "\n";
+    }
+    for (const ProgressEntry& entry : progress.visited) {
+        output << "visited\t" << entry.depth << "\t" << url_to_string(entry.url) << "\n";
     }
     for (const ProgressEntry& entry : progress.failed) {
         output << "failed\t" << entry.depth << "\t" << url_to_string(entry.url) << "\n";
@@ -193,7 +210,10 @@ bool is_safe_relative_path(const std::string& text) {
     const std::string filename = path.filename().string();
     if (filename == ".downloader_progress" ||
         filename == ".downloader_progress.tmp" ||
-        filename == ".downloader_response.tmp") {
+        filename == ".downloader_response.tmp" ||
+        (filename.compare(0, 21, ".downloader_response.") == 0 &&
+         filename.size() > 4 &&
+         filename.compare(filename.size() - 4, 4, ".tmp") == 0)) {
         return false;
     }
     return true;
@@ -224,7 +244,8 @@ bool load_progress(const std::filesystem::path& output_directory,
         return false;
     }
 
-    bool has_start = false, has_depth = false, has_external = false, has_end = false;
+    bool has_start = false, has_depth = false, has_external = false,
+         has_types = false, has_min_size = false, has_max_size = false, has_end = false;
     std::size_t line_number = 1;
     while (std::getline(input, line)) {
         ++line_number;
@@ -271,8 +292,39 @@ bool load_progress(const std::filesystem::path& output_directory,
             }
             progress.allow_external = fields[1] == "1";
             has_external = true;
+        } else if (key == "types" && fields.size() == 2) {
+            if (has_types || fields[1].empty()) {
+                error_message = where + "：types 欄位無效或重複。";
+                return false;
+            }
+            std::string::size_type start = 0;
+            while (true) {
+                const std::string::size_type comma = fields[1].find(',', start);
+                const std::string token = fields[1].substr(
+                    start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (token.empty()) {
+                    error_message = where + "：types 包含空白項目。";
+                    return false;
+                }
+                progress.allowed_types.push_back(lowercase(token));
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+            has_types = true;
+        } else if (key == "min_size" && fields.size() == 2) {
+            if (has_min_size || !parse_size(fields[1], progress.min_size)) {
+                error_message = where + "：min_size 無效或重複。";
+                return false;
+            }
+            has_min_size = true;
+        } else if (key == "max_size" && fields.size() == 2) {
+            if (has_max_size || !parse_size(fields[1], progress.max_size)) {
+                error_message = where + "：max_size 無效或重複。";
+                return false;
+            }
+            has_max_size = true;
         } else if ((key == "done" && fields.size() == 4) ||
-                   ((key == "failed" || key == "pending") && fields.size() == 3)) {
+                   ((key == "visited" || key == "failed" || key == "pending") && fields.size() == 3)) {
             ProgressEntry entry;
             if (!parse_size(fields[1], entry.depth) ||
                 !parse_url(fields[2], entry.url, url_error)) {
@@ -286,6 +338,8 @@ bool load_progress(const std::filesystem::path& output_directory,
                 }
                 entry.local_path = fields[3];
                 progress.done.push_back(entry);
+            } else if (key == "visited") {
+                progress.visited.push_back(entry);
             } else if (key == "failed") {
                 progress.failed.push_back(entry);
             } else {
@@ -307,6 +361,11 @@ bool load_progress(const std::filesystem::path& output_directory,
     }
     if (!has_start || !has_depth || !has_external) {
         error_message = "缺少下載設定欄位。";
+        return false;
+    }
+    if (progress.min_size > 0 && progress.max_size > 0 &&
+        progress.min_size > progress.max_size) {
+        error_message = "min_size 不可大於 max_size。";
         return false;
     }
     return true;

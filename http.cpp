@@ -384,7 +384,11 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
 
 bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
                                      ostream& output, string& error_message,
-                                     ProgressCallback progress) {
+                                     ProgressCallback progress,
+                                     HeaderCallback header_check,
+                                     const size_t* max_body_bytes,
+                                     bool* exceeded_max_bytes) {
+    if (exceeded_max_bytes != nullptr) *exceeded_max_bytes = false;
     response = HttpResponse{};
     error_message.clear();
     if (socket_fd < 0) {
@@ -435,6 +439,16 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         line_start = line_end + 2;
     }
 
+    if (response.status_code >= 300 && response.status_code < 400) {
+        const string* location = find_header(response, "Location");
+        if (location != nullptr) response.location = *location;
+    }
+    if (response.status_code >= 200 && response.status_code < 300 &&
+        header_check && !header_check(response)) {
+        error_message = "不符合下載篩選條件。";
+        return false;
+    }
+
     const string* transfer_encoding = find_header(response, "Transfer-Encoding");
     const string* content_length = find_header(response, "Content-Length");
     size_t total_length = 0;
@@ -445,7 +459,19 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
     size_t written_total = 0;
     if (progress) progress(0, total_length);
     string body_data = pending.substr(header_end + 4);
+    bool size_exceeded = false;
+    auto check_size_limit = [&](size_t incoming) {
+        if (max_body_bytes != nullptr && *max_body_bytes > 0 &&
+            (incoming > *max_body_bytes || written_total > *max_body_bytes - incoming)) {
+            size_exceeded = true;
+            if (exceeded_max_bytes != nullptr) *exceeded_max_bytes = true;
+            error_message = "檔案大小超過上限。";
+            return false;
+        }
+        return true;
+    };
     auto write_data = [&](const char* data, size_t size) {
+        if (!check_size_limit(size)) return false;
         output.write(data, static_cast<streamsize>(size));
         if (output) {
             written_total += size;
@@ -471,6 +497,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
             size_t chunk_size = 0;
             try { chunk_size = stoul(size_text, nullptr, 16); }
             catch (...) { error_message = "chunk size 無效。"; return false; }
+            if (!check_size_limit(chunk_size)) return false;
             position = line_end + 2;
             while (encoded.size() < position + chunk_size + 2) {
                 const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
@@ -480,7 +507,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
             }
             if (!write_data(encoded.data() + position, chunk_size) ||
                 encoded.compare(position + chunk_size, 2, "\r\n") != 0) {
-                error_message = "寫入 chunked body 失敗或格式無效。";
+                if (!size_exceeded) error_message = "寫入 chunked body 失敗或格式無效。";
                 return false;
             }
             position += chunk_size + 2;
@@ -492,16 +519,25 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         try { length = stoull(trim_header_value(*content_length)); }
         catch (...) { error_message = "Content-Length 格式無效。"; return false; }
         size_t written = min(length, body_data.size());
-        if (!write_data(body_data.data(), written)) { error_message = "寫入 body 失敗。"; return false; }
+        if (!write_data(body_data.data(), written)) {
+            if (!size_exceeded) error_message = "寫入 body 失敗。";
+            return false;
+        }
         while (written < length) {
             const ssize_t count = recv_with_stop(socket_fd, buffer, min(sizeof(buffer), length - written));
             if (count < 0) { error_message = recv_failure("response body"); return false; }
             if (count == 0) { error_message = "response body 中途斷線，短於 Content-Length。"; return false; }
-            if (!write_data(buffer, static_cast<size_t>(count))) { error_message = "寫入 body 失敗。"; return false; }
+            if (!write_data(buffer, static_cast<size_t>(count))) {
+                if (!size_exceeded) error_message = "寫入 body 失敗。";
+                return false;
+            }
             written += static_cast<size_t>(count);
         }
     } else {
-        if (!write_data(body_data.data(), body_data.size())) { error_message = "寫入 body 失敗。"; return false; }
+        if (!write_data(body_data.data(), body_data.size())) {
+            if (!size_exceeded) error_message = "寫入 body 失敗。";
+            return false;
+        }
         while (true) {
             const ssize_t count = recv_with_stop(socket_fd, buffer, sizeof(buffer));
             if (count < 0) {
@@ -509,7 +545,10 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
                 return false;
             }
             if (count == 0) break;
-            if (!write_data(buffer, static_cast<size_t>(count))) { error_message = "寫入 body 失敗。"; return false; }
+            if (!write_data(buffer, static_cast<size_t>(count))) {
+                if (!size_exceeded) error_message = "寫入 body 失敗。";
+                return false;
+            }
         }
     }
     if (response.status_code >= 300 && response.status_code < 400) {

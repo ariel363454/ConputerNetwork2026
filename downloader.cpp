@@ -5,32 +5,62 @@
 #include "html_parser.h"
 #include "state.h"
 
+#include <atomic>
 #include <cctype>
-#include <fstream>
 #include <chrono>
+#include <condition_variable>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <atomic>
+#include <memory>
+#include <mutex>
 #include <thread>
+#include <unordered_set>
+#include <vector>
 
 using namespace std;
 namespace fs = std::filesystem;
 
 namespace {
 
-// 下載中的半成品一律先寫到這個暫存檔，完整收完才 rename 成正式檔名，
-// 因此停止時正式路徑上不會出現不完整的檔案。
+// 下載中的半成品一律先寫到各自的暫存檔，完整收完才 rename 成正式檔名，
+// 因此多執行緒不會互相覆蓋，停止時正式路徑上也不會出現不完整的檔案。
 const char* const TEMPORARY_FILE_NAME = ".downloader_response.tmp";
+atomic<size_t> next_temp_id{1};
 
 void remove_quietly(const fs::path& path) {
     error_code ignored;
     fs::remove(path, ignored);
 }
 
+// 清除輸出目錄中可能殘留的單檔與多執行緒暫存檔（.downloader_response*.tmp）。
+void cleanup_response_temps(const fs::path& output_directory) {
+    remove_quietly(output_directory / TEMPORARY_FILE_NAME);
+    error_code dir_error;
+    for (const auto& entry : fs::directory_iterator(output_directory, dir_error)) {
+        if (dir_error) break;
+        const string name = entry.path().filename().string();
+        if (name.compare(0, 21, ".downloader_response.") == 0 &&
+            name.size() > 4 &&
+            name.compare(name.size() - 4, 4, ".tmp") == 0) {
+            remove_quietly(entry.path());
+        }
+    }
+}
+
 struct ProgressState {
     atomic<size_t> current{0};
     atomic<size_t> total{0};
     atomic<bool> done{false};
+};
+
+// 每個 worker 對應一個顯示槽位，讓獨立的 display_thread 定時彙整各執行緒的即時進度。
+struct WorkerSlot {
+    atomic<bool> active{false};
+    atomic<size_t> current{0};
+    atomic<size_t> total{0};
+    string label;
+    chrono::steady_clock::time_point start_time{};
 };
 
 void print_progress(const string& label, const ProgressState& state,
@@ -51,6 +81,26 @@ void print_progress(const string& label, const ProgressState& state,
         cout << " [--------------------] --% ETA --";
     }
     cout << " speed " << setprecision(1) << speed << " B/s" << flush;
+}
+
+void print_worker_progress(const WorkerSlot& slot) {
+    const size_t current = slot.current.load();
+    const size_t total = slot.total.load();
+    const double seconds = chrono::duration<double>(
+        chrono::steady_clock::now() - slot.start_time).count();
+    const double speed = seconds > 0.0 ? current / seconds : 0.0;
+    cout << slot.label << " " << current << " bytes";
+    if (total > 0) {
+        const double percent = 100.0 * current / total;
+        const int filled = min(20, static_cast<int>(percent / 5.0));
+        cout << " [" << string(filled, '#') << string(20 - filled, '-') << "] "
+             << fixed << setprecision(1) << percent << "%";
+        const double remaining = speed > 0.0 ? (total - current) / speed : 0.0;
+        cout << " ETA " << setprecision(1) << remaining << "s";
+    } else {
+        cout << " [--------------------] --% ETA --";
+    }
+    cout << " speed " << setprecision(1) << speed << " B/s";
 }
 
 string safe_component(const string& component) {
@@ -107,18 +157,163 @@ bool url_to_local_path(const Url& url, const fs::path& output_directory,
     return true;
 }
 
-bool download_page(const Url& url, const fs::path& output_directory,
-                   fs::path& saved_path, string& error_message,
-                   bool allow_external) {
+namespace {
+
+enum class PageResult {
+    Saved,
+    TraversedOnly,  // HTML 不在過濾清單中，但為遞迴探索已擷取連結（不存檔）
+    Skipped,        // 不符合過濾條件而略過
+    Failed,
+    Stopped
+};
+
+string to_lower_copy(string text) {
+    for (char& c : text) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    }
+    return text;
+}
+
+// 正規化副檔名：轉小寫、去掉前導 '.'，並將常見別名（jpeg->jpg、htm->html）歸一。
+string canonical_type(string ext) {
+    if (!ext.empty() && ext[0] == '.') ext.erase(0, 1);
+    ext = to_lower_copy(ext);
+    if (ext == "jpeg") return "jpg";
+    if (ext == "htm") return "html";
+    return ext;
+}
+
+// 取得 URL path 最後一段的副檔名（不含 '.'，忽略 query 字串）。
+string url_extension(const Url& url) {
+    string path = url.path;
+    const size_t query = path.find('?');
+    if (query != string::npos) path.erase(query);
+    if (path.empty() || path.back() == '/') return "";
+    const size_t slash = path.rfind('/');
+    const string name = slash == string::npos ? path : path.substr(slash + 1);
+    const size_t dot = name.rfind('.');
+    if (dot == string::npos || dot == 0 || dot + 1 >= name.size()) return "";
+    return canonical_type(name.substr(dot + 1));
+}
+
+// 從 HTTP response 的 Content-Type header 推斷對應副檔名。
+string content_type_extension(const HttpResponse& response) {
+    for (const auto& header : response.headers) {
+        if (to_lower_copy(header.first) != "content-type") continue;
+        string mime = header.second;
+        const size_t semicolon = mime.find(';');
+        if (semicolon != string::npos) mime.erase(semicolon);
+        const size_t first = mime.find_first_not_of(" \t");
+        if (first == string::npos) return "";
+        const size_t last = mime.find_last_not_of(" \t");
+        mime = to_lower_copy(mime.substr(first, last - first + 1));
+        if (mime == "image/jpeg" || mime == "image/jpg") return "jpg";
+        if (mime == "image/png") return "png";
+        if (mime == "image/gif") return "gif";
+        if (mime == "image/webp") return "webp";
+        if (mime == "image/bmp") return "bmp";
+        if (mime == "image/svg+xml") return "svg";
+        if (mime == "image/x-icon" || mime == "image/vnd.microsoft.icon") return "ico";
+        if (mime == "text/html" || mime == "application/xhtml+xml") return "html";
+        if (mime == "text/css") return "css";
+        if (mime == "text/plain") return "txt";
+        if (mime == "application/javascript" || mime == "text/javascript") return "js";
+        if (mime == "application/json") return "json";
+        if (mime == "application/xml" || mime == "text/xml") return "xml";
+        if (mime == "application/pdf") return "pdf";
+        if (mime == "application/zip") return "zip";
+        if (mime == "audio/mpeg") return "mp3";
+        if (mime == "video/mp4") return "mp4";
+        return "";
+    }
+    return "";
+}
+
+bool is_known_static_asset_extension(const string& ext) {
+    static const unordered_set<string> kStatic = {
+        "jpg", "png", "gif", "bmp", "webp", "svg", "ico",
+        "css", "js", "pdf", "zip", "tar", "gz", "rar", "7z",
+        "mp3", "wav", "ogg", "mp4", "avi", "mov", "mkv", "webm",
+        "ttf", "otf", "woff", "woff2", "eot",
+        "doc", "docx", "xls", "xlsx", "ppt", "pptx",
+        "txt", "xml", "json", "bin", "dat", "exe"
+    };
+    return kStatic.count(ext) > 0;
+}
+
+void extract_links_from_html_text(const Url& page_url, const string& html,
+                                  vector<Url>& children) {
+    children.clear();
+    vector<string> links;
+    extract_html_links(html, links);
+    for (const string& reference : links) {
+        if (reference.empty() || reference[0] == '#' ||
+            reference.compare(0, 5, "data:") == 0 ||
+            reference.compare(0, 11, "javascript:") == 0 ||
+            reference.compare(0, 7, "mailto:") == 0) {
+            continue;
+        }
+        Url child;
+        string resolve_error;
+        if (!resolve_url(page_url, reference, child, resolve_error)) continue;
+        children.push_back(child);
+    }
+}
+
+// 從 HTTP response header 嘗試解析 Content-Length；無此 header 或格式無效時回傳 false。
+bool parse_response_content_length(const HttpResponse& response, size_t& length) {
+    for (const auto& header : response.headers) {
+        if (to_lower_copy(header.first) != "content-length") continue;
+        const string whitespace = " \t";
+        const size_t first = header.second.find_first_not_of(whitespace);
+        if (first == string::npos) return false;
+        const size_t last = header.second.find_last_not_of(whitespace);
+        const string value = header.second.substr(first, last - first + 1);
+        try {
+            size_t parsed = 0;
+            const unsigned long long n = stoull(value, &parsed);
+            if (parsed != value.size()) return false;
+            length = static_cast<size_t>(n);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+    return false;
+}
+
+PageResult download_page_impl(const Url& url, const fs::path& output_directory,
+                              fs::path& saved_path, string& error_message,
+                              bool allow_external, ProgressCallback external_progress,
+                              mutex* file_mutex,
+                              const unordered_set<string>& allowed_types,
+                              size_t min_size, size_t max_size,
+                              bool need_links, vector<Url>& discovered_links) {
+    discovered_links.clear();
     Url current_url = url;
     constexpr int max_redirects = 5;
-    const fs::path temporary_path = output_directory / TEMPORARY_FILE_NAME;
+    const bool type_filtering = !allowed_types.empty();
+    const bool size_filtering = (min_size > 0 || max_size > 0);
+
+    // 連線前預判：開啟類型過濾時，已知的非 HTML 靜態資源若不符合清單就直接略過，節省連線。
+    if (type_filtering) {
+        const string ext = url_extension(current_url);
+        if (!ext.empty() && allowed_types.count(ext) == 0 &&
+            is_known_static_asset_extension(ext)) {
+            error_message = "不符合檔案類型過濾";
+            return PageResult::Skipped;
+        }
+    }
+
+    const size_t temp_id = next_temp_id.fetch_add(1);
+    const fs::path temporary_path =
+        output_directory / (".downloader_response." + to_string(temp_id) + ".tmp");
 
     for (int redirect_count = 0; redirect_count <= max_redirects; ++redirect_count) {
         if (stop_requested()) {
             remove_quietly(temporary_path);
             error_message = STOP_MESSAGE;
-            return false;
+            return PageResult::Stopped;
         }
         fs::path display_path;
         url_to_local_path(current_url, output_directory, display_path, error_message);
@@ -126,59 +321,128 @@ bool download_page(const Url& url, const fs::path& output_directory,
         const string progress_label = "下載: " + current_url.host + current_url.path +
                                       " -> " + display_path.string();
         const int socket_fd = send_get_request(current_url, error_message);
-        if (socket_fd < 0) return false;
+        if (socket_fd < 0) {
+            return stop_requested() ? PageResult::Stopped : PageResult::Failed;
+        }
 
         ofstream output(temporary_path, ios::binary | ios::trunc);
         if (!output) {
             error_message = "無法開啟暫存檔案: " + temporary_path.string();
             close_http_socket(socket_fd);
-            return false;
+            return PageResult::Failed;
         }
-        HttpResponse response;
-        ProgressState progress_state;
-        atomic<bool> display_finished{false};
-        thread display_thread([&]() {
-            while (!display_finished.load()) {
-                print_progress(progress_label, progress_state, start_time);
-                this_thread::sleep_for(chrono::milliseconds(100));
+
+        // 在收到 HTTP header 後、尚未讀取 body 前判斷類型與 Content-Length 大小限制。
+        bool skipped_by_header = false;
+        string skip_reason;
+        bool should_save_file = true;
+        bool has_known_length = false;
+        size_t stream_max_bytes = 0;
+        const HeaderCallback header_check = [&](const HttpResponse& resp) -> bool {
+            if (!type_filtering && !size_filtering) return true;
+            const string ext_url = url_extension(current_url);
+            const string ext_mime = content_type_extension(resp);
+            const bool is_html_resp = (ext_mime == "html") ||
+                                      (ext_mime.empty() && ext_url == "html");
+
+            bool type_ok = true;
+            if (type_filtering) {
+                type_ok = (!ext_url.empty() && allowed_types.count(ext_url) > 0) ||
+                          (!ext_mime.empty() && allowed_types.count(ext_mime) > 0);
             }
-            print_progress(progress_label, progress_state, start_time);
-            cout << "\n";
-        });
-        const ProgressCallback progress = [&](size_t current, size_t total) {
-            progress_state.current.store(current);
-            progress_state.total.store(total);
+
+            bool size_ok = true;
+            size_t content_length = 0;
+            has_known_length = parse_response_content_length(resp, content_length);
+            if (size_filtering && has_known_length) {
+                if (min_size > 0 && content_length < min_size) size_ok = false;
+                if (max_size > 0 && content_length > max_size) size_ok = false;
+            }
+
+            if (type_ok && size_ok) {
+                should_save_file = true;
+                // 若無 Content-Length 且設了大小上限，於串流接收期間超過上限即立刻中止。
+                if (!has_known_length && max_size > 0) {
+                    stream_max_bytes = max_size;
+                }
+                return true;
+            }
+            if (is_html_resp && need_links) {
+                // HTML 不符合類型或大小限制，但深度未達上限：暫存擷取子連結，不落盤。
+                should_save_file = false;
+                stream_max_bytes = 0;
+                return true;
+            }
+            skipped_by_header = true;
+            skip_reason = !type_ok ? "不符合檔案類型過濾" : "不符合檔案大小限制";
+            return false;
         };
-        const bool received = receive_http_response_to_stream(
-            socket_fd, response, output, error_message, progress);
-        display_finished.store(true);
-        display_thread.join();
+
+        HttpResponse response;
+        bool received = false;
+        bool exceeded_max_bytes = false;
+        if (external_progress) {
+            received = receive_http_response_to_stream(
+                socket_fd, response, output, error_message, external_progress,
+                header_check, &stream_max_bytes, &exceeded_max_bytes);
+        } else {
+            ProgressState progress_state;
+            atomic<bool> display_finished{false};
+            thread display_thread([&]() {
+                while (!display_finished.load()) {
+                    print_progress(progress_label, progress_state, start_time);
+                    this_thread::sleep_for(chrono::milliseconds(100));
+                }
+                print_progress(progress_label, progress_state, start_time);
+                cout << "\n";
+            });
+            const ProgressCallback progress = [&](size_t current, size_t total) {
+                progress_state.current.store(current);
+                progress_state.total.store(total);
+            };
+            received = receive_http_response_to_stream(
+                socket_fd, response, output, error_message, progress,
+                header_check, &stream_max_bytes, &exceeded_max_bytes);
+            display_finished.store(true);
+            display_thread.join();
+        }
         output.close();
         close_http_socket(socket_fd);
+        if (skipped_by_header) {
+            remove_quietly(temporary_path);
+            error_message = skip_reason;
+            return PageResult::Skipped;
+        }
+        if (exceeded_max_bytes) {
+            // 無 Content-Length（如 chunked）時串流累計超過 --max-size，直接中止並刪除暫存檔。
+            remove_quietly(temporary_path);
+            error_message = "檔案大小超過上限（無 Content-Length，串流中中止）";
+            return PageResult::Skipped;
+        }
         if (!received || !output) {
             if (received && !output) {
                 error_message = "寫入暫存檔案失敗: " + temporary_path.string();
             }
             remove_quietly(temporary_path);
-            return false;
+            return stop_requested() ? PageResult::Stopped : PageResult::Failed;
         }
 
         if (response.status_code >= 300 && response.status_code < 400) {
             if (response.location.empty()) {
                 error_message = "重新導向 response 缺少 Location。";
                 remove_quietly(temporary_path);
-                return false;
+                return PageResult::Failed;
             }
             if (redirect_count == max_redirects) {
                 error_message = "重新導向次數超過上限。";
                 remove_quietly(temporary_path);
-                return false;
+                return PageResult::Failed;
             }
             Url redirected_url;
             if (!resolve_url(current_url, response.location, redirected_url,
                              error_message)) {
                 remove_quietly(temporary_path);
-                return false;
+                return PageResult::Failed;
             }
             current_url = redirected_url;
             continue;
@@ -187,33 +451,59 @@ bool download_page(const Url& url, const fs::path& output_directory,
         if (response.status_code < 200 || response.status_code >= 300) {
             error_message = "HTTP 回應狀態碼: " + to_string(response.status_code);
             remove_quietly(temporary_path);
-            return false;
+            return PageResult::Failed;
         }
         if (!url_to_local_path(current_url, output_directory, saved_path,
                                error_message)) {
             remove_quietly(temporary_path);
-            return false;
+            return PageResult::Failed;
         }
-        bool is_html = false;
-        for (const auto& header : response.headers) {
-            if (header.first.size() == 12) {
-                string name = header.first;
-                for (char& c : name) if (c >= 'A' && c <= 'Z') c = c - 'A' + 'a';
-                if (name == "content-type" && header.second.find("text/html") != string::npos) {
-                    is_html = true;
+
+        const string ext_mime = content_type_extension(response);
+        const bool is_html = (ext_mime == "html");
+
+        // 無 Content-Length 時，收完暫存檔後再以實際大小檢查下限／上限。
+        if (should_save_file && size_filtering && !has_known_length) {
+            error_code size_error;
+            const uintmax_t actual_size = fs::file_size(temporary_path, size_error);
+            if (!size_error &&
+                ((min_size > 0 && actual_size < min_size) ||
+                 (max_size > 0 && actual_size > max_size))) {
+                if (is_html && need_links) {
+                    should_save_file = false;
+                } else {
+                    remove_quietly(temporary_path);
+                    error_message = "不符合檔案大小限制（無 Content-Length，下載後檢查）";
+                    return PageResult::Skipped;
                 }
             }
         }
+
+        // 若僅為遞迴掃描連結而下載（不符合過濾類型），擷取連結後即刪除暫存檔、不落盤。
+        if (!should_save_file) {
+            if (need_links) {
+                ifstream input(temporary_path, ios::binary);
+                const string html((istreambuf_iterator<char>(input)), {});
+                input.close();
+                extract_links_from_html_text(current_url, html, discovered_links);
+            }
+            remove_quietly(temporary_path);
+            return PageResult::TraversedOnly;
+        }
+
         if (is_html) {
             ifstream input(temporary_path, ios::binary);
             string html((istreambuf_iterator<char>(input)), {});
             input.close();
+            if (need_links) {
+                extract_links_from_html_text(current_url, html, discovered_links);
+            }
             string rewritten;
             if (!rewrite_html_links(html, current_url, saved_path,
                                     output_directory, allow_external,
                                     rewritten, error_message)) {
                 remove_quietly(temporary_path);
-                return false;
+                return PageResult::Failed;
             }
             ofstream rewritten_output(temporary_path, ios::binary | ios::trunc);
             rewritten_output.write(rewritten.data(), static_cast<streamsize>(rewritten.size()));
@@ -221,15 +511,27 @@ bool download_page(const Url& url, const fs::path& output_directory,
             if (!rewritten_output) {
                 error_message = "寫入改寫後 HTML 失敗。";
                 remove_quietly(temporary_path);
-                return false;
+                return PageResult::Failed;
+            }
+        } else if (need_links) {
+            const string ext_saved = canonical_type(saved_path.extension().string());
+            if (ext_saved == "html") {
+                ifstream input(temporary_path, ios::binary);
+                const string html((istreambuf_iterator<char>(input)), {});
+                input.close();
+                extract_links_from_html_text(current_url, html, discovered_links);
             }
         }
         if (stop_requested()) {
             // 改寫期間才收到停止指令：不把檔案搬進正式路徑，留給進度檔記為 pending。
             remove_quietly(temporary_path);
             error_message = STOP_MESSAGE;
-            return false;
+            return PageResult::Stopped;
         }
+
+        // 建立目標目錄與 rename 搬移受 file_mutex 保護，避免多執行緒競爭同一個目錄或目標檔名。
+        unique_lock<mutex> file_lock;
+        if (file_mutex != nullptr) file_lock = unique_lock<mutex>(*file_mutex);
         error_code file_error;
         fs::create_directories(saved_path.parent_path(), file_error);
         if (file_error) {
@@ -237,7 +539,7 @@ bool download_page(const Url& url, const fs::path& output_directory,
                             saved_path.parent_path().string() +
                             " (" + file_error.message() + ")";
             remove_quietly(temporary_path);
-            return false;
+            return PageResult::Failed;
         }
         error_code remove_old_error;
         fs::remove(saved_path, remove_old_error);
@@ -246,22 +548,45 @@ bool download_page(const Url& url, const fs::path& output_directory,
             error_message = "無法建立輸出檔案: " + saved_path.string() +
                             " (" + file_error.message() + ")";
             remove_quietly(temporary_path);
-            return false;
+            return PageResult::Failed;
         }
-        return true;
+        return PageResult::Saved;
     }
     error_message = "重新導向失敗。";
-    return false;
+    return PageResult::Failed;
+}
+
+}
+
+bool download_page(const Url& url, const fs::path& output_directory,
+                   fs::path& saved_path, string& error_message,
+                   bool allow_external) {
+    static const unordered_set<string> kEmptyTypes;
+    vector<Url> unused_links;
+    return download_page_impl(url, output_directory, saved_path, error_message,
+                              allow_external, {}, nullptr, kEmptyTypes,
+                              0, 0, false, unused_links) == PageResult::Saved;
 }
 
 bool download_site(const Url& start_url, const fs::path& output_directory,
                    size_t max_depth, bool allow_external,
                    string& error_message,
-                   const ProgressData* resume_progress) {
+                   const ProgressData* resume_progress,
+                   size_t max_concurrency,
+                   const vector<string>& allowed_types,
+                   size_t min_size, size_t max_size) {
     error_message.clear();
+    const size_t worker_count = max<size_t>(1, max_concurrency);
+    unordered_set<string> allowed_set;
+    for (const string& type : allowed_types) {
+        const string normalized = canonical_type(type);
+        if (!normalized.empty()) allowed_set.insert(normalized);
+    }
+
     const auto site_start = chrono::steady_clock::now();
     size_t downloaded_files = 0;
     size_t failed_files = 0;
+    size_t skipped_files = 0;
     uintmax_t downloaded_bytes = 0;
     DownloadQueue queue;
 
@@ -273,7 +598,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
     }
 
     // 上次程式被強制結束時可能殘留的半成品與進度暫存檔，開始前先清掉。
-    remove_quietly(output_directory / TEMPORARY_FILE_NAME);
+    cleanup_response_temps(output_directory);
     remove_quietly(progress_file_path(output_directory).string() + ".tmp");
 
     // 進度資料：成功 / 失敗清單隨下載累積，停止時再補上尚未下載的工作。
@@ -281,6 +606,9 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
     progress.start_url = start_url;
     progress.max_depth = max_depth;
     progress.allow_external = allow_external;
+    progress.allowed_types = allowed_types;
+    progress.min_size = min_size;
+    progress.max_size = max_size;
 
     if (resume_progress != nullptr) {
         // 繼續下載：已完成的物件若本機檔還在就跳過並計入統計；若已遺失則重新排入佇列。
@@ -298,6 +626,11 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                 queue.add_task({entry.url, entry.depth});
             }
         }
+        for (const ProgressEntry& entry : resume_progress->visited) {
+            progress.visited.push_back(entry);
+            queue.mark_done(entry.url);
+            ++skipped_files;
+        }
         for (const ProgressEntry& entry : resume_progress->failed) {
             progress.failed.push_back(entry);
             queue.mark_done(entry.url);
@@ -306,7 +639,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         for (const ProgressEntry& entry : resume_progress->pending) {
             queue.add_task({entry.url, entry.depth});
         }
-        if (queue.empty() && progress.done.empty()) {
+        if (queue.empty() && progress.done.empty() && progress.visited.empty()) {
             queue.add_start_url(start_url);
         }
         cout << "[繼續] 跳過已完成 " << progress.done.size()
@@ -315,17 +648,236 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         queue.add_start_url(start_url);
     }
 
-    // 結束時（完成或停止）顯示成功 / 失敗數量。
+    // ---- 多執行緒共享狀態與三把互不巢狀的 mutex（避免 race condition 與死鎖）----
+    // 1. state_mutex：保護佇列、去重集合、進行中 worker 數、統計數字與進度清單。
+    // 2. display_mutex：保護終端輸出與各 worker 顯示槽位的標籤／起始時間。
+    // 3. file_mutex：保護目標目錄建立與檔案 rename。
+    mutex state_mutex;
+    condition_variable state_cv;
+    mutex display_mutex;
+    mutex file_mutex;
+
+    size_t active_workers = 0;
+    bool finished = queue.empty();
+    bool start_page_failed = false;
+    string start_page_error;
+    vector<DownloadTask> interrupted_tasks;
+
+    vector<unique_ptr<WorkerSlot>> slots;
+    slots.reserve(worker_count);
+    for (size_t i = 0; i < worker_count; ++i) {
+        slots.push_back(make_unique<WorkerSlot>());
+    }
+    bool progress_line_dirty = false;
+    atomic<bool> display_finished{false};
+
+    // 獨立顯示執行緒：每 150ms 彙整並刷新正在下載的物件進度。
+    thread display_thread([&]() {
+        while (!display_finished.load()) {
+            {
+                lock_guard<mutex> lock(display_mutex);
+                size_t running = 0;
+                const WorkerSlot* first_active = nullptr;
+                for (const auto& slot : slots) {
+                    if (slot->active.load()) {
+                        if (first_active == nullptr) first_active = slot.get();
+                        ++running;
+                    }
+                }
+                if (running > 0 && first_active != nullptr) {
+                    cout << "\r";
+                    if (worker_count > 1) {
+                        cout << "[同時 " << running << "/" << worker_count << "] ";
+                    }
+                    print_worker_progress(*first_active);
+                    if (running > 1) {
+                        cout << " (另有 " << (running - 1) << " 個下載中)";
+                    }
+                    cout << "   " << flush;
+                    progress_line_dirty = true;
+                }
+            }
+            this_thread::sleep_for(chrono::milliseconds(150));
+        }
+        lock_guard<mutex> lock(display_mutex);
+        if (progress_line_dirty) {
+            cout << "\n" << flush;
+            progress_line_dirty = false;
+        }
+    });
+
+    // Worker thread pool：最多同時執行 worker_count 條下載執行緒。
+    vector<thread> workers;
+    workers.reserve(worker_count);
+    for (size_t worker_id = 0; worker_id < worker_count; ++worker_id) {
+        workers.emplace_back([&, worker_id]() {
+            WorkerSlot& slot = *slots[worker_id];
+            while (true) {
+                DownloadTask task;
+                {
+                    unique_lock<mutex> lock(state_mutex);
+                    state_cv.wait_for(lock, chrono::milliseconds(200), [&]() {
+                        return finished || stop_requested() || !queue.empty();
+                    });
+                    if (finished || stop_requested()) {
+                        break;
+                    }
+                    if (queue.empty()) {
+                        continue;
+                    }
+                    task = queue.pop();
+                    ++active_workers;
+                }
+
+                fs::path display_path;
+                string path_error;
+                url_to_local_path(task.url, output_directory, display_path, path_error);
+                {
+                    lock_guard<mutex> lock(display_mutex);
+                    slot.label = "下載: " + task.url.host + task.url.path +
+                                 " -> " + display_path.string();
+                    slot.start_time = chrono::steady_clock::now();
+                }
+                slot.current.store(0);
+                slot.total.store(0);
+                slot.active.store(true);
+
+                const ProgressCallback progress_callback = [&](size_t current, size_t total) {
+                    slot.current.store(current);
+                    slot.total.store(total);
+                };
+
+                fs::path saved_path;
+                string download_error;
+                vector<Url> discovered_links;
+                const PageResult result = download_page_impl(
+                    task.url, output_directory, saved_path, download_error,
+                    allow_external, progress_callback, &file_mutex,
+                    allowed_set, min_size, max_size,
+                    task.depth < max_depth, discovered_links);
+
+                slot.active.store(false);
+
+                uintmax_t file_size = 0;
+                bool has_size = false;
+                if (result == PageResult::Saved) {
+                    error_code size_error;
+                    file_size = fs::file_size(saved_path, size_error);
+                    has_size = !size_error;
+                }
+
+                size_t files_snapshot = 0;
+                size_t failed_snapshot = 0;
+                uintmax_t bytes_snapshot = 0;
+                {
+                    lock_guard<mutex> lock(state_mutex);
+                    if (result == PageResult::Stopped) {
+                        interrupted_tasks.push_back(task);
+                        finished = true;
+                    } else if (result == PageResult::Failed) {
+                        if (task.depth == 0) {
+                            start_page_failed = true;
+                            start_page_error = "起始頁下載失敗: " + download_error;
+                            finished = true;
+                        } else {
+                            ++failed_files;
+                            progress.failed.push_back({task.url, task.depth, ""});
+                        }
+                    } else if (result == PageResult::Skipped ||
+                               result == PageResult::TraversedOnly) {
+                        ++skipped_files;
+                        progress.visited.push_back({task.url, task.depth, ""});
+                        for (const Url& child : discovered_links) {
+                            queue.add_link(child, start_url, task.depth, max_depth,
+                                           allow_external);
+                        }
+                    } else {
+                        progress.done.push_back({task.url, task.depth,
+                                                 saved_path.lexically_normal()
+                                                     .lexically_relative(base_directory)
+                                                     .generic_string()});
+                        if (has_size) {
+                            ++downloaded_files;
+                            downloaded_bytes += file_size;
+                        }
+                        for (const Url& child : discovered_links) {
+                            queue.add_link(child, start_url, task.depth, max_depth,
+                                           allow_external);
+                        }
+                        files_snapshot = downloaded_files;
+                        failed_snapshot = failed_files;
+                        bytes_snapshot = downloaded_bytes;
+                    }
+                    --active_workers;
+                    if (!finished && queue.empty() && active_workers == 0) {
+                        finished = true;
+                    }
+                }
+                state_cv.notify_all();
+
+                if (result == PageResult::Failed && task.depth > 0) {
+                    lock_guard<mutex> lock(display_mutex);
+                    if (progress_line_dirty) {
+                        cout << "\n";
+                        progress_line_dirty = false;
+                    }
+                    cerr << "[失敗] " << task.url.host << task.url.path
+                         << "：" << download_error << "\n";
+                } else if (result == PageResult::Skipped) {
+                    lock_guard<mutex> lock(display_mutex);
+                    if (progress_line_dirty) {
+                        cout << "\n";
+                        progress_line_dirty = false;
+                    }
+                    cout << "[略過] " << task.url.host << task.url.path
+                         << "（" << (download_error.empty() ? "不符合下載條件" : download_error) << "）\n";
+                } else if (result == PageResult::TraversedOnly) {
+                    lock_guard<mutex> lock(display_mutex);
+                    if (progress_line_dirty) {
+                        cout << "\n";
+                        progress_line_dirty = false;
+                    }
+                    cout << "[掃描] " << task.url.host << task.url.path
+                         << "（僅擷取連結，未儲存）\n";
+                } else if (result == PageResult::Saved) {
+                    const double elapsed = chrono::duration<double>(
+                        chrono::steady_clock::now() - site_start).count();
+                    lock_guard<mutex> lock(display_mutex);
+                    if (progress_line_dirty) {
+                        cout << "\n";
+                        progress_line_dirty = false;
+                    }
+                    cout << "[完成] " << task.url.host << task.url.path
+                         << " (" << file_size << " bytes)\n"
+                         << "[總計] 檔案: " << files_snapshot
+                         << "，失敗: " << failed_snapshot
+                         << "，容量: " << bytes_snapshot << " bytes"
+                         << "，耗時: " << fixed << setprecision(1) << elapsed << "s\n";
+                }
+            }
+        });
+    }
+
+    // 等待所有 worker 與顯示執行緒安全結束，再進行最終輸出與進度存檔。
+    for (thread& worker : workers) {
+        if (worker.joinable()) worker.join();
+    }
+    display_finished.store(true);
+    if (display_thread.joinable()) display_thread.join();
+
     const auto print_summary = [&]() {
         cout << "[結果] 成功 " << downloaded_files << " 個、失敗 "
-             << failed_files << " 個，共 " << downloaded_bytes << " bytes\n";
+             << failed_files << " 個";
+        if (skipped_files > 0) {
+            cout << "、略過 " << skipped_files << " 個";
+        }
+        cout << "，共 " << downloaded_bytes << " bytes\n";
     };
 
-    // 使用者停止：把中斷的工作（若有）與佇列剩餘工作記為 pending，寫入進度檔。
-    const auto stop_and_save = [&](const DownloadTask* interrupted) {
+    if (stop_requested()) {
         progress.pending.clear();
-        if (interrupted != nullptr) {
-            progress.pending.push_back({interrupted->url, interrupted->depth, ""});
+        for (const DownloadTask& task : interrupted_tasks) {
+            progress.pending.push_back({task.url, task.depth, ""});
         }
         for (const DownloadTask& task : queue.pending_tasks()) {
             progress.pending.push_back({task.url, task.depth, ""});
@@ -341,77 +893,13 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         }
         error_message = STOP_MESSAGE;
         return false;
-    };
-
-    while (!queue.empty()) {
-        // 每個物件開始前檢查停止旗標；下載中的物件則由 http 模組的 recv 迴圈中斷。
-        if (stop_requested()) return stop_and_save(nullptr);
-        const DownloadTask task = queue.pop();
-        fs::path saved_path;
-        string download_error;
-        if (!download_page(task.url, output_directory, saved_path,
-                           download_error, allow_external)) {
-            if (stop_requested()) {
-                // 半成品只存在暫存檔，download_page 已刪除，不會留下不完整的檔案；
-                // 這個物件記為 pending，之後繼續下載時會重抓。
-                return stop_and_save(&task);
-            }
-            if (task.depth == 0) {
-                // 起始頁（使用者指定的主頁）失敗：整體視為失敗，不繼續。
-                error_message = "起始頁下載失敗: " + download_error;
-                return false;
-            }
-            // 子資源失敗：記錄後略過，不中斷整體下載。
-            ++failed_files;
-            progress.failed.push_back({task.url, task.depth, ""});
-            cerr << "[失敗] " << task.url.host << task.url.path
-                 << "：" << download_error << "\n";
-            continue;
-        }
-
-        progress.done.push_back({task.url, task.depth,
-                                 saved_path.lexically_normal()
-                                     .lexically_relative(base_directory)
-                                     .generic_string()});
-        error_code size_error;
-        const uintmax_t file_size = fs::file_size(saved_path, size_error);
-        if (!size_error) {
-            ++downloaded_files;
-            downloaded_bytes += file_size;
-        }
-        const double elapsed = chrono::duration<double>(
-            chrono::steady_clock::now() - site_start).count();
-        cout << "[總計] 檔案: " << downloaded_files
-             << "，失敗: " << failed_files
-             << "，容量: " << downloaded_bytes << " bytes"
-             << "，耗時: " << fixed << setprecision(1) << elapsed << "s\n";
-
-        if (task.depth >= max_depth) continue;
-        const string extension = saved_path.extension().string();
-        if (extension != ".htm" && extension != ".html" &&
-            extension != ".HTML" && extension != ".HTM") {
-            continue;
-        }
-
-        ifstream input(saved_path, ios::binary);
-        if (!input) continue;
-        const string html((istreambuf_iterator<char>(input)), {});
-        vector<string> links;
-        extract_html_links(html, links);
-        for (const string& reference : links) {
-            if (reference.empty() || reference[0] == '#' ||
-                reference.compare(0, 5, "data:") == 0 ||
-                reference.compare(0, 11, "javascript:") == 0 ||
-                reference.compare(0, 7, "mailto:") == 0) {
-                continue;
-            }
-            Url child;
-            string resolve_error;
-            if (!resolve_url(task.url, reference, child, resolve_error)) continue;
-            queue.add_link(child, start_url, task.depth, max_depth,
-                           allow_external);
-        }
     }
+
+    if (start_page_failed) {
+        error_message = start_page_error;
+        return false;
+    }
+
     print_summary();
     remove_progress(output_directory);  // 全部完成，不再需要進度檔
     return true;

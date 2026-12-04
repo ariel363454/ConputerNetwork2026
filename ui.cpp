@@ -4,6 +4,8 @@
 #include "downloader.h"
 #include "state.h"
 #include "url.h"
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <iostream>
 #include <limits>
@@ -12,13 +14,95 @@
 using namespace std;
 namespace fs = std::filesystem;
 
+namespace {
+
+// 解析逗號分隔的檔案類型清單（例如 "jpg,png" 或 ".JPG, .png"），轉小寫並去重。
+bool parse_allowed_types(const string& text, vector<string>& result) {
+    result.clear();
+    if (text.empty()) return false;
+    string::size_type start = 0;
+    while (true) {
+        const string::size_type comma = text.find(',', start);
+        string token = text.substr(
+            start, comma == string::npos ? string::npos : comma - start);
+        const string whitespace = " \t\r";
+        const string::size_type first = token.find_first_not_of(whitespace);
+        if (first == string::npos) return false;
+        const string::size_type last = token.find_last_not_of(whitespace);
+        token = token.substr(first, last - first + 1);
+        if (!token.empty() && token[0] == '.') token.erase(0, 1);
+        if (token.empty()) return false;
+        for (char& character : token) {
+            const unsigned char byte = static_cast<unsigned char>(character);
+            if (!isalnum(byte) && character != '-' && character != '_') return false;
+            character = static_cast<char>(tolower(byte));
+        }
+        if (find(result.begin(), result.end(), token) == result.end()) {
+            result.push_back(token);
+        }
+        if (comma == string::npos) break;
+        start = comma + 1;
+    }
+    return !result.empty();
+}
+
+string join_types(const vector<string>& types) {
+    string text;
+    for (size_t i = 0; i < types.size(); ++i) {
+        if (i > 0) text += ", ";
+        text += types[i];
+    }
+    return text;
+}
+
+// 解析檔案大小字串（例如 "102400"、"100KB"、"2MB"、"1GB"），回傳位元組數（必須 > 0）。
+bool parse_byte_size(const string& raw, size_t& bytes) {
+    const string whitespace = " \t\r";
+    const string::size_type first = raw.find_first_not_of(whitespace);
+    if (first == string::npos) return false;
+    const string::size_type last = raw.find_last_not_of(whitespace);
+    const string text = raw.substr(first, last - first + 1);
+
+    size_t pos = 0;
+    while (pos < text.size() && isdigit(static_cast<unsigned char>(text[pos]))) ++pos;
+    if (pos == 0) return false;
+
+    unsigned long long value = 0;
+    try {
+        value = stoull(text.substr(0, pos));
+    } catch (...) {
+        return false;
+    }
+    if (value == 0) return false;
+
+    string unit = text.substr(pos);
+    for (char& c : unit) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+
+    unsigned long long multiplier = 1;
+    if (unit.empty() || unit == "b") multiplier = 1;
+    else if (unit == "k" || unit == "kb") multiplier = 1024ULL;
+    else if (unit == "m" || unit == "mb") multiplier = 1024ULL * 1024ULL;
+    else if (unit == "g" || unit == "gb") multiplier = 1024ULL * 1024ULL * 1024ULL;
+    else return false;
+
+    if (value > numeric_limits<size_t>::max() / multiplier) return false;
+    bytes = static_cast<size_t>(value * multiplier);
+    return true;
+}
+
+}
+
 void print_usage(const char* program) {
     cerr << "用法: " << program << " <URL> <輸出目錄> [選項]\n"
          << "\n"
          << "目前支援的選項:\n"
          << "  -h, --help       顯示這段說明\n"
          << "  --allow-external 允許下載不同 host 的連結\n"
-         << "  --depth N        遞迴下載最大深度（預設 0）\n";
+         << "  --depth N        遞迴下載最大深度（預設 0）\n"
+         << "  --concurrency N  同時下載檔案上限（預設 1，範圍 1~64）\n"
+         << "  --types LIST     只下載指定類型（逗號分隔，例如 jpg,png）\n"
+         << "  --min-size SIZE  只下載大於等於此大小的檔案（例如 100KB、1MB）\n"
+         << "  --max-size SIZE  只下載小於等於此大小的檔案（例如 5MB）\n";
 }
 
 bool validate_output_directory(const string& path) {
@@ -93,11 +177,44 @@ bool parse_command_line(int argc, char* argv[], CommandLineOptions& options) {
                 cerr << "錯誤: depth 必須是非負整數。\n";
                 return false;
             }
+        } else if (string(argv[index]) == "--concurrency" && index + 1 < argc) {
+            try {
+                const string value = argv[++index];
+                size_t parsed = 0;
+                const unsigned long long concurrency = stoull(value, &parsed);
+                if (parsed != value.size() || concurrency < 1 || concurrency > 64) {
+                    throw invalid_argument("concurrency");
+                }
+                options.max_concurrency = static_cast<size_t>(concurrency);
+            } catch (...) {
+                cerr << "錯誤: concurrency 必須是 1 到 64 之間的正整數。\n";
+                return false;
+            }
+        } else if (string(argv[index]) == "--types" && index + 1 < argc) {
+            if (!parse_allowed_types(argv[++index], options.allowed_types)) {
+                cerr << "錯誤: types 格式無效（請以逗號分隔副檔名，例如 jpg,png）。\n";
+                return false;
+            }
+        } else if (string(argv[index]) == "--min-size" && index + 1 < argc) {
+            if (!parse_byte_size(argv[++index], options.min_size)) {
+                cerr << "錯誤: min-size 格式無效（請輸入正整數或加單位 B/KB/MB/GB，例如 100KB）。\n";
+                return false;
+            }
+        } else if (string(argv[index]) == "--max-size" && index + 1 < argc) {
+            if (!parse_byte_size(argv[++index], options.max_size)) {
+                cerr << "錯誤: max-size 格式無效（請輸入正整數或加單位 B/KB/MB/GB，例如 5MB）。\n";
+                return false;
+            }
         } else {
             cerr << "錯誤: 尚未支援選項: " << argv[index] << "\n";
             print_usage(argv[0]);
             return false;
         }
+    }
+
+    if (options.min_size > 0 && options.max_size > 0 && options.min_size > options.max_size) {
+        cerr << "錯誤: 最小檔案大小不可大於最大檔案大小。\n";
+        return false;
     }
 
     return true;
@@ -128,6 +245,51 @@ bool read_interactive_options(CommandLineOptions& options) {
         catch (...) { cerr << "錯誤: depth 必須是非負整數。\n"; return false; }
     }
 
+    cout << "請輸入同時下載檔案上限（預設 1，範圍 1~64）: ";
+    string concurrency_text;
+    getline(cin, concurrency_text);
+    if (!concurrency_text.empty()) {
+        try {
+            size_t parsed = 0;
+            const unsigned long long concurrency = stoull(concurrency_text, &parsed);
+            if (parsed != concurrency_text.size() || concurrency < 1 || concurrency > 64) {
+                throw invalid_argument("concurrency");
+            }
+            options.max_concurrency = static_cast<size_t>(concurrency);
+        } catch (...) {
+            cerr << "錯誤: concurrency 必須是 1 到 64 之間的正整數。\n";
+            return false;
+        }
+    }
+
+    cout << "請輸入只下載的檔案類型（例如 jpg,png，留空表示全部）: ";
+    string types_text;
+    getline(cin, types_text);
+    if (!types_text.empty() && !parse_allowed_types(types_text, options.allowed_types)) {
+        cerr << "錯誤: 檔案類型格式無效（請以逗號分隔副檔名，例如 jpg,png）。\n";
+        return false;
+    }
+
+    cout << "請輸入最小檔案大小限制（例如 100KB，留空表示不限）: ";
+    string min_size_text;
+    getline(cin, min_size_text);
+    if (!min_size_text.empty() && !parse_byte_size(min_size_text, options.min_size)) {
+        cerr << "錯誤: 最小檔案大小格式無效（例如 100KB、1MB）。\n";
+        return false;
+    }
+
+    cout << "請輸入最大檔案大小限制（例如 5MB，留空表示不限）: ";
+    string max_size_text;
+    getline(cin, max_size_text);
+    if (!max_size_text.empty() && !parse_byte_size(max_size_text, options.max_size)) {
+        cerr << "錯誤: 最大檔案大小格式無效（例如 5MB）。\n";
+        return false;
+    }
+    if (options.min_size > 0 && options.max_size > 0 && options.min_size > options.max_size) {
+        cerr << "錯誤: 最小檔案大小不可大於最大檔案大小。\n";
+        return false;
+    }
+
     string url_error;
     if (!parse_url(options.url, options.parsed_url, url_error)) {
         cerr << "錯誤: URL 格式無效；" << url_error << "\n";
@@ -139,7 +301,17 @@ bool read_interactive_options(CommandLineOptions& options) {
 
 void print_options(const CommandLineOptions& options) {
     cout << "URL: " << options.url << "\n"
-         << "輸出目錄: " << options.output_directory << "\n";
+         << "輸出目錄: " << options.output_directory << "\n"
+         << "同時下載上限: " << options.max_concurrency << "\n";
+    if (!options.allowed_types.empty()) {
+        cout << "檔案類型過濾: " << join_types(options.allowed_types) << "\n";
+    }
+    if (options.min_size > 0) {
+        cout << "最小檔案大小: " << options.min_size << " bytes\n";
+    }
+    if (options.max_size > 0) {
+        cout << "最大檔案大小: " << options.max_size << " bytes\n";
+    }
 }
 
 namespace {
@@ -207,14 +379,27 @@ int run_program(int argc, char* argv[]) {
             cout << "偵測到未完成的下載進度：\n"
                  << "  起始 URL: " << url_to_string(saved_progress.start_url) << "\n"
                  << "  深度: " << saved_progress.max_depth
-                 << "，外部網站: " << (saved_progress.allow_external ? "允許" : "不允許") << "\n"
+                 << "，外部網站: " << (saved_progress.allow_external ? "允許" : "不允許");
+            if (!saved_progress.allowed_types.empty()) {
+                cout << "，檔案類型: " << join_types(saved_progress.allowed_types);
+            }
+            if (saved_progress.min_size > 0) {
+                cout << "，最小: " << saved_progress.min_size << " B";
+            }
+            if (saved_progress.max_size > 0) {
+                cout << "，最大: " << saved_progress.max_size << " B";
+            }
+            cout << "\n"
                  << "  已完成: " << saved_progress.done.size()
                  << " 個，未完成: " << saved_progress.pending.size()
                  << " 個，失敗: " << saved_progress.failed.size() << " 個\n";
             const bool settings_differ =
                 url_to_string(saved_progress.start_url) != url_to_string(options.parsed_url) ||
                 saved_progress.max_depth != options.max_depth ||
-                saved_progress.allow_external != options.allow_external;
+                saved_progress.allow_external != options.allow_external ||
+                saved_progress.allowed_types != options.allowed_types ||
+                saved_progress.min_size != options.min_size ||
+                saved_progress.max_size != options.max_size;
             if (settings_differ) {
                 cout << "注意: 目前參數與進度檔不同；若選擇「繼續」，將沿用進度檔原本的設定。\n";
             }
@@ -229,6 +414,9 @@ int run_program(int argc, char* argv[]) {
                 options.url = url_to_string(saved_progress.start_url);
                 options.max_depth = saved_progress.max_depth;
                 options.allow_external = saved_progress.allow_external;
+                options.allowed_types = saved_progress.allowed_types;
+                options.min_size = saved_progress.min_size;
+                options.max_size = saved_progress.max_size;
                 resume_progress = &saved_progress;
             } else {
                 const size_t deleted = delete_completed_files(options.output_directory, saved_progress);
@@ -243,7 +431,10 @@ int run_program(int argc, char* argv[]) {
     start_stop_listener();
     const bool downloaded = download_site(options.parsed_url, options.output_directory,
                                           options.max_depth, options.allow_external,
-                                          download_error, resume_progress);
+                                          download_error, resume_progress,
+                                          options.max_concurrency,
+                                          options.allowed_types,
+                                          options.min_size, options.max_size);
     stop_stop_listener();
     if (stop_requested()) {
         cout << "下載已停止。\n";

@@ -22,6 +22,8 @@ struct HttpResponse {
 };
 
 using ProgressCallback = std::function<void(std::size_t, std::size_t)>;
+// 在解析完 HTTP header、尚未讀取 body 前呼叫；回傳 false 會立即中止接收（供過濾功能使用）。
+using HeaderCallback = std::function<bool(const HttpResponse&)>;
 
 // 建立 TCP 連線並送出一個 HTTP/1.1 GET request。
 // 成功時回傳已送出 request 的 socket；呼叫端必須用 close_http_socket() 關閉。
@@ -34,7 +36,10 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
 bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
                                      std::ostream& output,
                                      std::string& error_message,
-                                     ProgressCallback progress = {});
+                                     ProgressCallback progress = {},
+                                     HeaderCallback header_check = {},
+                                     const std::size_t* max_body_bytes = nullptr,
+                                     bool* exceeded_max_bytes = nullptr);
 
 void close_http_socket(int socket_fd);
 
