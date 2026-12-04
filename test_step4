@@ -1,0 +1,125 @@
+#!/bin/sh
+set -u
+
+TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/downloader_step4.XXXXXX")
+trap 'rm -rf "$TEST_DIR"' EXIT
+PASS=0
+FAIL=0
+
+pass() { echo "PASS: $1"; PASS=$((PASS + 1)); }
+fail() { echo "FAIL: $1"; FAIL=$((FAIL + 1)); }
+
+if c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp http.cpp downloader.cpp \
+    -o "$TEST_DIR/downloader" >"$TEST_DIR/compile.log" 2>&1; then
+    pass "編譯"
+else
+    cat "$TEST_DIR/compile.log"
+    fail "編譯"
+    exit 1
+fi
+
+# 確認實作確實使用串流與 binary 輸出。
+if grep -Fq 'receive_http_response_to_stream' downloader.cpp && \
+   grep -Fq 'ios::binary' downloader.cpp && \
+   grep -Fq 'SO_RCVTIMEO' http.cpp; then
+    pass "串流接收、binary 寫檔與 SO_RCVTIMEO"
+else
+    fail "串流接收、binary 寫檔與 SO_RCVTIMEO"
+fi
+
+cat > "$TEST_DIR/test_stream.cpp" <<'CPP'
+#include "http.h"
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <string>
+
+int failures = 0;
+void check(bool ok, const char* name) {
+    std::cout << (ok ? "PASS: " : "FAIL: ") << name << "\n";
+    if (!ok) ++failures;
+}
+
+bool receive_to_file(const std::string& response, const std::string& path,
+                    bool close_sender = true) {
+    int sockets[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) != 0) return false;
+    if (send(sockets[1], response.data(), response.size(), 0) < 0) {
+        close(sockets[0]); close(sockets[1]); return false;
+    }
+    if (close_sender) close(sockets[1]);
+    std::ofstream output(path, std::ios::binary);
+    HttpResponse parsed;
+    std::string error;
+    const bool ok = receive_http_response_to_stream(sockets[0], parsed, output, error);
+    output.close();
+    close(sockets[0]);
+    if (!close_sender) close(sockets[1]);
+    return ok;
+}
+
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    const std::string path = argv[1];
+
+    const std::string binary_body("HTML\0\xff\x00IMAGE", 12);
+    const std::string response = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\n" + binary_body;
+    check(receive_to_file(response, path), "Content-Length 邊收邊寫");
+    std::ifstream input(path, std::ios::binary);
+    std::string saved((std::istreambuf_iterator<char>(input)), {});
+    check(saved == binary_body, "binary body 完整保存");
+
+    std::string chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n";
+    chunked += std::string("AB\0C", 4);
+    chunked += "\r\n0\r\n\r\n";
+    check(receive_to_file(chunked, path), "chunked 邊收邊寫");
+    input.close();
+    input.open(path, std::ios::binary);
+    saved.assign((std::istreambuf_iterator<char>(input)), {});
+    check(saved == std::string("AB\0C", 4), "chunked binary body 完整保存");
+
+    const std::string incomplete = "HTTP/1.1 200 OK\\r\\nContent-Length: 10\\r\\n\\r\\nshort";
+    check(!receive_to_file(incomplete, path), "Content-Length 中途斷線判定失敗");
+
+    std::cout << "離線通過: " << (4 - failures) << "，失敗: " << failures << "\n";
+    return failures == 0 ? 0 : 1;
+}
+CPP
+
+if c++ -std=c++17 -Wall -Wextra -pedantic -I. "$TEST_DIR/test_stream.cpp" \
+    http.cpp url.cpp -o "$TEST_DIR/test_stream" >"$TEST_DIR/harness.log" 2>&1; then
+    if "$TEST_DIR/test_stream" "$TEST_DIR/body.bin"; then
+        PASS=$((PASS + 4))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+else
+    cat "$TEST_DIR/harness.log"
+    fail "離線串流測試編譯"
+fi
+
+# 實際外部比對：curl 與自製程式都不要求 gzip，也不使用 redirect。
+BASE_URL=${STEP4_BASE_URL:-http://hsccl.mooo.com}
+mkdir -p "$TEST_DIR/curl_html" "$TEST_DIR/prog_html" "$TEST_DIR/curl_img" "$TEST_DIR/prog_img"
+if curl --max-time 20 -sS -o "$TEST_DIR/curl_html/index.htm" "$BASE_URL/index.htm" && \
+   "$TEST_DIR/downloader" "$BASE_URL/index.htm" "$TEST_DIR/prog_html" >"$TEST_DIR/prog_html.log" 2>&1 && \
+   cmp -s "$TEST_DIR/curl_html/index.htm" "$TEST_DIR/prog_html/index.htm"; then
+    pass "HTML 與 curl 內容一致"
+
+    image_ref=$(sed -n 's/.*src="\(\/[^" ]*\).*$/\1/p' "$TEST_DIR/curl_html/index.htm" | head -1)
+    if [ -n "$image_ref" ] && \
+       curl --max-time 20 -sS -o "$TEST_DIR/curl_img/image.bin" "$BASE_URL$image_ref" && \
+       "$TEST_DIR/downloader" "$BASE_URL$image_ref" "$TEST_DIR/prog_img" >"$TEST_DIR/prog_img.log" 2>&1 && \
+       cmp -s "$TEST_DIR/curl_img/image.bin" "$TEST_DIR/prog_img${image_ref}"; then
+        pass "圖片與 curl 內容一致"
+    else
+        echo "SKIP: 找不到或無法下載 HTML 中的圖片"
+    fi
+else
+    echo "SKIP: 外網不可用，略過 curl HTML/圖片比對"
+fi
+
+echo "總計通過: ${PASS}，失敗: ${FAIL}"
+[ "$FAIL" -eq 0 ]

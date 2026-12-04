@@ -1,5 +1,6 @@
 #include "ui.h"
 
+#include "downloader.h"
 #include "url.h"
 #include <filesystem>
 #include <iostream>
@@ -123,5 +124,13 @@ int run_program(int argc, char* argv[]) {
         return 0;
     }
     print_options(options);
+    fs::path saved_path;
+    string download_error;
+    if (!download_page(options.parsed_url, options.output_directory,
+                       saved_path, download_error)) {
+        cerr << "錯誤: " << download_error << "\n";
+        return 1;
+    }
+    cout << "已儲存: " << saved_path.string() << "\n";
     return 0;
 }

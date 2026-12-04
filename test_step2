@@ -22,7 +22,7 @@ pass() {
     PASS=$((PASS + 1))
 }
 
-if ! c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp -o "$TEST_BIN" \
+if ! c++ -std=c++17 -Wall -Wextra -pedantic main.cpp ui.cpp url.cpp http.cpp downloader.cpp -o "$TEST_BIN" \
     >"$TEST_DIR/compile.out" 2>&1; then
     cat "$TEST_DIR/compile.out"
     echo "FAIL: 編譯"
@@ -46,11 +46,11 @@ run_test() {
     fi
 }
 
-run_test "有效 URL 與既有目錄" 0 "URL: http://example.com" \
+run_test "有效 URL 與既有目錄（離線環境）" 1 "URL: http://example.com" \
     "http://example.com" "$TEST_DIR"
 
 NEW_DIR="$TEST_DIR/new/nested"
-run_test "建立不存在的輸出目錄" 0 "輸出目錄: $NEW_DIR" \
+run_test "建立不存在的輸出目錄（離線環境）" 1 "輸出目錄: $NEW_DIR" \
     "http://example.com/path" "$NEW_DIR"
 if [ -d "$NEW_DIR" ]; then
     pass "輸出目錄確實建立"
@@ -76,10 +76,10 @@ run_test "拒絕未知選項" 1 "尚未支援選項" \
 interactive_output=$(printf 'http://interactive.example/page\n%s\n' "$TEST_DIR/interactive" | \
     "$TEST_BIN" 2>&1)
 interactive_status=$?
-if [ "$interactive_status" -eq 0 ] && \
+if [ "$interactive_status" -eq 1 ] && \
    printf '%s' "$interactive_output" | grep -Fq "URL: http://interactive.example/page" && \
    [ -d "$TEST_DIR/interactive" ]; then
-    pass "互動模式與目錄建立"
+    pass "互動模式參數與目錄建立（離線環境）"
 else
     echo "$interactive_output"
     fail "互動模式與目錄建立"

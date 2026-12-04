@@ -3,6 +3,7 @@
 
 #include "url.h"
 #include <cstddef>
+#include <ostream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -26,6 +27,10 @@ int send_get_request(const Url& url, std::string& error_message);
 // 讀取 Connection: close 的完整 response，並解析 status line、headers 與 body 起點。
 bool receive_http_response(int socket_fd, HttpResponse& response,
                            std::string& error_message);
+
+bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
+                                     std::ostream& output,
+                                     std::string& error_message);
 
 void close_http_socket(int socket_fd);
 

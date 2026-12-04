@@ -3,16 +3,55 @@
 #include <cerrno>
 #include <cstring>
 #include <netdb.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <sstream>
 #include <stdexcept>
 #include <algorithm>
 #include <cctype>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 using namespace std;
 
 namespace {
+
+constexpr int IO_TIMEOUT_SECONDS = 10;
+
+bool connect_with_timeout(int socket_fd, const sockaddr* address,
+                          socklen_t address_length) {
+    const int flags = fcntl(socket_fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) < 0) return false;
+    const int result = connect(socket_fd, address, address_length);
+    if (result < 0 && errno != EINPROGRESS) {
+        fcntl(socket_fd, F_SETFL, flags);
+        return false;
+    }
+    if (result < 0) {
+        pollfd descriptor{socket_fd, POLLOUT, 0};
+        if (poll(&descriptor, 1, IO_TIMEOUT_SECONDS * 1000) <= 0) {
+            fcntl(socket_fd, F_SETFL, flags);
+            errno = ETIMEDOUT;
+            return false;
+        }
+        int socket_error = 0;
+        socklen_t error_length = sizeof(socket_error);
+        if (getsockopt(socket_fd, SOL_SOCKET, SO_ERROR, &socket_error,
+                       &error_length) < 0 || socket_error != 0) {
+            fcntl(socket_fd, F_SETFL, flags);
+            errno = socket_error == 0 ? ECONNREFUSED : socket_error;
+            return false;
+        }
+    }
+    return fcntl(socket_fd, F_SETFL, flags) == 0;
+}
+
+void set_io_timeout(int socket_fd) {
+    timeval timeout{IO_TIMEOUT_SECONDS, 0};
+    setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
 
 bool send_all(int socket_fd, const string& request, string& error_message) {
     size_t sent = 0;
@@ -77,7 +116,8 @@ int send_get_request(const Url& url, string& error_message) {
             last_error = strerror(errno);
             continue;
         }
-        if (connect(socket_fd, address->ai_addr, address->ai_addrlen) == 0) {
+        if (connect_with_timeout(socket_fd, address->ai_addr, address->ai_addrlen)) {
+            set_io_timeout(socket_fd);
             break;
         }
         last_error = strerror(errno);
@@ -212,6 +252,10 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
         const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
         if (count < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+                error_message = "等待 HTTP response 逾時。";
+                return false;
+            }
             error_message = string("recv 失敗: ") + strerror(errno);
             return false;
         }
@@ -282,6 +326,147 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
         }
     }
 
+    if (response.status_code >= 300 && response.status_code < 400) {
+        const string* location = find_header(response, "Location");
+        if (location != nullptr) response.location = *location;
+    }
+    return true;
+}
+
+bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
+                                     ostream& output, string& error_message) {
+    response = HttpResponse{};
+    error_message.clear();
+    if (socket_fd < 0) {
+        error_message = "socket 無效。";
+        return false;
+    }
+
+    string pending;
+    char buffer[8192];
+    string::size_type header_end = string::npos;
+    while ((header_end = pending.find("\r\n\r\n")) == string::npos) {
+        const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+                error_message = "等待 HTTP header 逾時。";
+                return false;
+            }
+            error_message = string("recv 失敗: ") + strerror(errno);
+            return false;
+        }
+        if (count == 0) {
+            error_message = "HTTP response 缺少 header 結束標記。";
+            return false;
+        }
+        pending.append(buffer, static_cast<size_t>(count));
+    }
+
+    const string header_block = pending.substr(0, header_end);
+    response.raw_data = pending.substr(0, header_end + 4);
+    response.body_start = header_end + 4;
+    const string::size_type first_line_end = header_block.find("\r\n");
+    if (first_line_end == string::npos) {
+        error_message = "HTTP response 缺少 status line。";
+        return false;
+    }
+    response.status_line = header_block.substr(0, first_line_end);
+    if (!parse_status_line(response.status_line, response, error_message)) return false;
+
+    string::size_type line_start = first_line_end + 2;
+    while (line_start < header_block.size()) {
+        const string::size_type line_end = header_block.find("\r\n", line_start);
+        const string::size_type end = line_end == string::npos ? header_block.size() : line_end;
+        const string line = header_block.substr(line_start, end - line_start);
+        const string::size_type colon = line.find(':');
+        if (colon == string::npos || colon == 0) {
+            error_message = "HTTP header 格式無效。";
+            return false;
+        }
+        response.headers.emplace_back(line.substr(0, colon),
+                                     trim_header_value(line.substr(colon + 1)));
+        if (line_end == string::npos) break;
+        line_start = line_end + 2;
+    }
+
+    const string* transfer_encoding = find_header(response, "Transfer-Encoding");
+    const string* content_length = find_header(response, "Content-Length");
+    string body_data = pending.substr(header_end + 4);
+    auto write_data = [&](const char* data, size_t size) {
+        output.write(data, static_cast<streamsize>(size));
+        return static_cast<bool>(output);
+    };
+    if (transfer_encoding != nullptr && lowercase(*transfer_encoding).find("chunked") != string::npos) {
+        string encoded = body_data;
+        size_t position = 0;
+        while (true) {
+            while (encoded.find("\r\n", position) == string::npos) {
+                const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+                    error_message = "等待 chunked body 逾時。"; return false;
+                }
+                if (count <= 0) { error_message = "chunked body 中途斷線。"; return false; }
+                encoded.append(buffer, static_cast<size_t>(count));
+            }
+            const size_t line_end = encoded.find("\r\n", position);
+            string size_text = encoded.substr(position, line_end - position);
+            const size_t extension = size_text.find(';');
+            if (extension != string::npos) size_text.erase(extension);
+            size_text = trim_header_value(size_text);
+            size_t chunk_size = 0;
+            try { chunk_size = stoul(size_text, nullptr, 16); }
+            catch (...) { error_message = "chunk size 無效。"; return false; }
+            position = line_end + 2;
+            while (encoded.size() < position + chunk_size + 2) {
+                const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+                if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+                    error_message = "等待 chunked body 逾時。"; return false;
+                }
+                if (count <= 0) { error_message = "chunked body 中途斷線。"; return false; }
+                encoded.append(buffer, static_cast<size_t>(count));
+            }
+            if (!write_data(encoded.data() + position, chunk_size) ||
+                encoded.compare(position + chunk_size, 2, "\r\n") != 0) {
+                error_message = "寫入 chunked body 失敗或格式無效。";
+                return false;
+            }
+            position += chunk_size + 2;
+            if (chunk_size == 0) break;
+            if (position > 65536) { encoded.erase(0, position); position = 0; }
+        }
+    } else if (content_length != nullptr) {
+        size_t length = 0;
+        try { length = stoull(trim_header_value(*content_length)); }
+        catch (...) { error_message = "Content-Length 格式無效。"; return false; }
+        size_t written = min(length, body_data.size());
+        if (!write_data(body_data.data(), written)) { error_message = "寫入 body 失敗。"; return false; }
+        while (written < length) {
+            const ssize_t count = recv(socket_fd, buffer, min(sizeof(buffer), length - written), 0);
+            if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT)) {
+                error_message = "等待 response body 逾時。"; return false;
+            }
+            if (count <= 0) { error_message = "response body 中途斷線，短於 Content-Length。"; return false; }
+            if (!write_data(buffer, static_cast<size_t>(count))) { error_message = "寫入 body 失敗。"; return false; }
+            written += static_cast<size_t>(count);
+        }
+    } else {
+        if (!write_data(body_data.data(), body_data.size())) { error_message = "寫入 body 失敗。"; return false; }
+        while (true) {
+            const ssize_t count = recv(socket_fd, buffer, sizeof(buffer), 0);
+            if (count < 0) {
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
+                    error_message = "等待 response body 逾時。";
+                } else {
+                    error_message = string("recv 失敗: ") + strerror(errno);
+                }
+                return false;
+            }
+            if (count == 0) break;
+            if (!write_data(buffer, static_cast<size_t>(count))) { error_message = "寫入 body 失敗。"; return false; }
+        }
+    }
     if (response.status_code >= 300 && response.status_code < 400) {
         const string* location = find_header(response, "Location");
         if (location != nullptr) response.location = *location;
