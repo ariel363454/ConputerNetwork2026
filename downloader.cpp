@@ -27,6 +27,10 @@ namespace {
 // 下載中的半成品一律先寫到各自的暫存檔，完整收完才rename成正式檔名，
 // 所以多執行緒不會互相覆蓋，停止時正式路徑上也不會出現不完整的檔案
 const char* const TEMPORARY_FILE_NAME = ".downloader_response.tmp";
+constexpr int SINGLE_DISPLAY_REFRESH_MS = 100;  // 單檔模式進度條刷新間隔（毫秒）
+constexpr int DISPLAY_REFRESH_MS = 150;         // 全站下載共用顯示執行緒刷新間隔（毫秒）
+constexpr int WORKER_WAIT_MS = 200;             // Worker 等待佇列喚醒間隔（毫秒，用於定時檢查停止旗標）
+constexpr int MAX_REDIRECTS = 5;                // 3xx 重新導向上限，避免無限迴圈
 atomic<size_t> next_temp_id{1};
 
 // 安全刪除檔案（透過error_code忽略檔案不存在等錯誤，避免清理階段丟出例外）
@@ -313,9 +317,9 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
                               bool need_links, vector<Url>& discovered_links,
                               const Url* start_url = nullptr,
                               bool rewrite_html_now = true) {
+    // ===== 1. 連線前類型預判與建立獨立暫存檔路徑 =====
     discovered_links.clear();
     Url current_url = url;
-    constexpr int max_redirects = 5;
     const bool type_filtering = !allowed_types.empty();
     const bool size_filtering = (min_size > 0 || max_size > 0);
 
@@ -333,7 +337,8 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
     const fs::path temporary_path =
         output_directory / (".downloader_response." + to_string(temp_id) + ".tmp");
 
-    for (int redirect_count = 0; redirect_count <= max_redirects; ++redirect_count) {
+    // ===== 2. 連線、送出 GET 並開啟暫存檔（含最多 MAX_REDIRECTS 次重導向） =====
+    for (int redirect_count = 0; redirect_count <= MAX_REDIRECTS; ++redirect_count) {
         if (stop_requested()) {
             remove_quietly(temporary_path);
             error_message = STOP_MESSAGE;
@@ -357,6 +362,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return PageResult::Failed;
         }
 
+        // ===== 3. Header 過濾回呼（類型與 Content-Length 下載前預判） =====
         // 步驟2：在收到HTTP header之後、還沒讀取body前判斷類型跟Content-Length大小限制
         bool skipped_by_header = false;
         string skip_reason;
@@ -403,6 +409,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return false;
         };
 
+        // ===== 4. 串流接收 body 與中斷／過濾收尾 =====
         // 步驟3：串流接收body（如果由download_site呼叫就共用外層display_thread，單檔呼叫則自建顯示執行緒）
         HttpResponse response;
         bool received = false;
@@ -417,7 +424,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             thread display_thread([&]() {
                 while (!display_finished.load()) {
                     print_progress(progress_label, progress_state, start_time);
-                    this_thread::sleep_for(chrono::milliseconds(100));
+                    this_thread::sleep_for(chrono::milliseconds(SINGLE_DISPLAY_REFRESH_MS));
                 }
                 print_progress(progress_label, progress_state, start_time);
                 cout << "\n";
@@ -453,14 +460,15 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return stop_requested() ? PageResult::Stopped : PageResult::Failed;
         }
 
-        // 步驟4：處理3xx重新導向（最多追蹤max_redirects次，防止無限重導向迴圈）
+        // ===== 5. 狀態碼處理（3xx 重導向與非 2xx 失敗）與無 Content-Length 大小檢查 =====
+        // 步驟4：處理3xx重新導向（最多追蹤MAX_REDIRECTS次，防止無限重導向迴圈）
         if (response.status_code >= 300 && response.status_code < 400) {
             if (response.location.empty()) {
                 error_message = "重新導向 response 缺少 Location。";
                 remove_quietly(temporary_path);
                 return PageResult::Failed;
             }
-            if (redirect_count == max_redirects) {
+            if (redirect_count == MAX_REDIRECTS) {
                 error_message = "重新導向次數超過上限。";
                 remove_quietly(temporary_path);
                 return PageResult::Failed;
@@ -519,6 +527,7 @@ PageResult download_page_impl(const Url& url, const fs::path& output_directory,
             return PageResult::TraversedOnly;
         }
 
+        // ===== 6. HTML 子連結擷取與原子 rename 提交 =====
         // 步驟6：針對HTML頁面截取子連結（獨立呼叫時順帶改寫連結；全站下載則延後至完成後統一改寫）
         if (is_html) {
             ifstream input(temporary_path, ios::binary);
@@ -608,6 +617,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                    size_t max_concurrency,
                    const vector<string>& allowed_types,
                    size_t min_size, size_t max_size) {
+    // ===== 1. 初始化：統計、佇列、殘留清理與進度資料 =====
     error_message.clear();
     const size_t worker_count = max<size_t>(1, max_concurrency);
     unordered_set<string> allowed_set;
@@ -645,6 +655,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
     progress.min_size = min_size;
     progress.max_size = max_size;
 
+    // ===== 2. 繼續下載：載入舊進度或加入起始頁 =====
     if (resume_progress != nullptr) {
         // 繼續下載：已完成的物件如果本機檔還在就跳過然後計入統計；如果已經遺失就重新排入佇列
         for (const ProgressEntry& entry : resume_progress->done) {
@@ -686,6 +697,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         queue.add_start_url(start_url);
     }
 
+    // ===== 3. 啟動顯示執行緒與多執行緒共享狀態 =====
     // ---- 多執行緒共享狀態與三把互不巢狀的mutex（避免race condition跟Deadlock）----
     // 1. state_mutex：保護佇列、去重集合、進行中worker數、統計數字與進度清單
     // 2. display_mutex：保護終端輸出與各worker顯示槽位的標籤／起始時間
@@ -735,7 +747,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                     progress_line_dirty = true;
                 }
             }
-            this_thread::sleep_for(chrono::milliseconds(150));
+            this_thread::sleep_for(chrono::milliseconds(DISPLAY_REFRESH_MS));
         }
         lock_guard<mutex> lock(display_mutex);
         if (progress_line_dirty) {
@@ -744,6 +756,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         }
     });
 
+    // ===== 4. Worker 迴圈：取任務 → 過濾 → 下載 → 解析連結 =====
     // Worker thread pool：最多同時執行worker_count條下載執行緒
     vector<thread> workers;
     workers.reserve(worker_count);
@@ -756,7 +769,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
                 {
                     unique_lock<mutex> lock(state_mutex);
                     // 每200ms叫一次重查stop_requested()，確認所有等待中worker都能即時收工
-                    state_cv.wait_for(lock, chrono::milliseconds(200), [&]() {
+                    state_cv.wait_for(lock, chrono::milliseconds(WORKER_WAIT_MS), [&]() {
                         return finished || stop_requested() || !queue.empty();
                     });
                     if (finished || stop_requested()) {
@@ -911,6 +924,7 @@ bool download_site(const Url& start_url, const fs::path& output_directory,
         });
     }
 
+    // ===== 5. 收尾：等待執行緒、停止存檔、統一改寫 HTML 與最終統計 =====
     // 等待所有worker跟顯示執行緒安全結束，再進行最終輸出跟進度存檔
     for (thread& worker : workers) {
         if (worker.joinable()) worker.join();
