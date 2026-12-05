@@ -4,7 +4,7 @@
 
 namespace {
 
-// 將字串轉為全小寫（供 URL 去重鍵與設定欄位正規化使用）。
+// 把字串轉為全小寫（供URL去重鍵跟設定欄位正規化用）
 std::string lowercase(const std::string& text) {
     std::string result = text;
     for (char& character : result) {
@@ -17,13 +17,13 @@ std::string lowercase(const std::string& text) {
 
 }
 
-// 產生正規化 URL 去重鍵（小寫 scheme://host:port + path），避免大小寫差異造成重複抓取。
+// 產生正規化URL去重鍵（小寫scheme://host:port + path），避免大小寫差異重複抓
 std::string DownloadQueue::url_key(const Url& url) {
     return lowercase(url.scheme) + "://" + lowercase(url.host) + ":" +
            std::to_string(url.port) + url.path;
 }
 
-// 加入起始頁（深度 0），若已存在去重集合則略過。
+// 加入起始頁（深度 0），如果已經存在去重集合就略過
 bool DownloadQueue::add_start_url(const Url& url) {
     if (!scheduled_urls_.insert(url_key(url)).second) {
         return false;
@@ -32,10 +32,10 @@ bool DownloadQueue::add_start_url(const Url& url) {
     return true;
 }
 
-// 加入下一層子連結（depth + 1）；超過最大深度或重複 URL 時拒絕加入。
+// 加入下一層子連結（depth + 1）；超過最大深度或重複URL時拒絕加入
 bool DownloadQueue::add_link(const Url& url, std::size_t depth,
                              std::size_t max_depth) {
-    // depth 0 代表只下載起始頁，不加入任何下一層連結。
+    // depth 0代表只下載起始頁，不加入任何下一層連結
     if (depth >= max_depth) {
         return false;
     }
@@ -46,7 +46,7 @@ bool DownloadQueue::add_link(const Url& url, std::size_t depth,
     return true;
 }
 
-// 依外部網站開關檢查 host，通過後才加入下一層佇列。
+// 依外部網站開關檢查host，通過後才加入下一層佇列
 bool DownloadQueue::add_link(const Url& url, const Url& start_url,
                              std::size_t depth, std::size_t max_depth,
                              bool allow_external) {
@@ -56,29 +56,29 @@ bool DownloadQueue::add_link(const Url& url, const Url& start_url,
     return add_link(url, depth, max_depth);
 }
 
-// 回傳待下載佇列是否為空。
+// 回傳待下載佇列是否為空
 bool DownloadQueue::empty() const {
     return tasks_.empty();
 }
 
-// 依 FIFO 順序（廣度優先）取出下一個待下載工作。
+// 照FIFO順序（廣度優先）取出下一個待下載工作
 DownloadTask DownloadQueue::pop() {
     DownloadTask task = tasks_.front();
     tasks_.pop_front();
     return task;
 }
 
-// 回傳目前佇列中等待下載的工作數。
+// 回傳目前佇列中等待下載的工作數
 std::size_t DownloadQueue::size() const {
     return tasks_.size();
 }
 
-// 複製回傳所有尚未開始的工作清單（停止寫入進度檔用）。
+// 複製回傳所有尚未開始的工作清單（停止寫入進度檔用）
 std::vector<DownloadTask> DownloadQueue::pending_tasks() const {
     return std::vector<DownloadTask>(tasks_.begin(), tasks_.end());
 }
 
-// 續傳還原用：直接以原深度將未完成工作放回佇列並加入去重集合。
+// 續傳還原用：直接用原深度把未完成工作放回佇列並加入去重集合
 bool DownloadQueue::add_task(const DownloadTask& task) {
     if (!scheduled_urls_.insert(url_key(task.url)).second) {
         return false;
@@ -87,16 +87,16 @@ bool DownloadQueue::add_task(const DownloadTask& task) {
     return true;
 }
 
-// 續傳還原用：標記已完成或已略過的 URL，避免重複抓取。
+// 續傳還原用：標記已完成或已略過的URL，避免重複抓取
 void DownloadQueue::mark_done(const Url& url) {
     scheduled_urls_.insert(url_key(url));
 }
 
-// 將 Url 序列化為單行字串（預設 port 80 省略，空白字元轉百分比編碼以維持 tab 分隔格式）。
+// 把Url序列化為單行字串（預設port 80省略，空白字元轉成百分比編碼以維持tab分隔格式）
 std::string url_to_string(const Url& url) {
     std::string text = url.scheme + "://" + url.host;
     if (url.port != 80) text += ":" + std::to_string(url.port);
-    // 進度檔以 tab / 換行分隔欄位，路徑中的空白字元改用百分比編碼，避免破壞格式。
+    // 進度檔以tab /換行分隔欄位，路徑中的空白字元改用百分比編碼，避免破壞格式
     for (char character : url.path.empty() ? std::string("/") : url.path) {
         if (character == ' ') text += "%20";
         else if (character == '\t') text += "%09";
@@ -107,12 +107,12 @@ std::string url_to_string(const Url& url) {
     return text;
 }
 
-// 回傳指定輸出目錄下的進度檔路徑（.downloader_progress）。
+// 回傳指定輸出目錄下的進度檔路徑（.downloader_progress）
 std::filesystem::path progress_file_path(const std::filesystem::path& output_directory) {
     return output_directory / ".downloader_progress";
 }
 
-// 原子寫入進度檔：先寫入 .downloader_progress.tmp，確認完整寫出後再 rename 覆蓋正式進度檔。
+// 原子寫入進度檔：先寫入.downloader_progress.tmp，確認完整寫出後再rename覆蓋正式進度檔
 bool save_progress(const std::filesystem::path& output_directory,
                    const ProgressData& progress, std::string& error_message) {
     const std::filesystem::path final_path = progress_file_path(output_directory);
@@ -163,7 +163,7 @@ bool save_progress(const std::filesystem::path& output_directory,
         return false;
     }
 
-    // rename 是原子操作：讀到的進度檔不是舊版就是完整的新版。
+    // rename是原子操作：讀到的進度檔不是舊版就是完整的新版
     std::error_code file_error;
     std::filesystem::rename(temporary_path, final_path, file_error);
     if (file_error) {
@@ -175,7 +175,7 @@ bool save_progress(const std::filesystem::path& output_directory,
     return true;
 }
 
-// 刪除進度檔與可能殘留的進度暫存檔（全部下載完成或重新下載時呼叫）。
+// 刪除進度檔跟可能殘留的進度暫存檔（全部下載完成或重新下載時呼叫）
 void remove_progress(const std::filesystem::path& output_directory) {
     const std::filesystem::path final_path = progress_file_path(output_directory);
     std::error_code ignored;
@@ -185,7 +185,7 @@ void remove_progress(const std::filesystem::path& output_directory) {
 
 namespace {
 
-// 以 tab 切割一行文字。
+// 用tab切割一行文字
 std::vector<std::string> split_tabs(const std::string& line) {
     std::vector<std::string> fields;
     std::string::size_type start = 0;
@@ -198,7 +198,7 @@ std::vector<std::string> split_tabs(const std::string& line) {
     }
 }
 
-// 解析非負整數；整個字串都必須是數字。
+// 解析非負整數；整個字串都必須是數字
 bool parse_size(const std::string& text, std::size_t& value) {
     if (text.empty() || text.size() > 18) return false;
     value = 0;
@@ -209,8 +209,8 @@ bool parse_size(const std::string& text, std::size_t& value) {
     return true;
 }
 
-// 檢查本機路徑是安全的相對路徑（不可為絕對路徑、不可含 . / ..、不可指向內部暫存/進度檔），
-// 避免進度檔損毀或遭竄改時刪到輸出目錄以外或程式內部檔案。
+// 檢查本機路徑是安全的相對路徑（不可以是絕對路徑、不可以包含. / ..、不可以指向內部暫存/進度檔），
+// 避免進度檔損毀或遭竄改時刪到輸出目錄以外或程式內部檔案
 bool is_safe_relative_path(const std::string& text) {
     if (text.empty()) return false;
     for (unsigned char character : text) {
@@ -236,7 +236,7 @@ bool is_safe_relative_path(const std::string& text) {
 
 }
 
-// 讀取並嚴格驗證進度檔：檢查檔頭版本、二進位亂碼、重複欄位、路徑安全性與 end 結尾標記。
+// 讀取並嚴格驗證進度檔：檢查檔頭版本、二進位亂碼、重複欄位、路徑安全性跟end結尾標記
 bool load_progress(const std::filesystem::path& output_directory,
                    ProgressData& progress, std::string& error_message) {
     progress = ProgressData{};
@@ -387,7 +387,7 @@ bool load_progress(const std::filesystem::path& output_directory,
     return true;
 }
 
-// 依進度檔 done 清單刪除所有先前已完成的檔案，並由內往外清理變空的子目錄（保留輸出目錄本身）。
+// 依進度檔done清單刪掉所有先前已完成的檔案，然後由內往外清理變空的子目錄（保留輸出目錄本身）
 std::size_t delete_completed_files(const std::filesystem::path& output_directory,
                                    const ProgressData& progress) {
     std::filesystem::path base = output_directory.lexically_normal();
@@ -401,7 +401,7 @@ std::size_t delete_completed_files(const std::filesystem::path& output_directory
         std::error_code error;
         if (std::filesystem::remove(file, error)) ++deleted;
 
-        // 由內往外移除變空的子目錄，但不刪除輸出目錄本身。
+        // 由內往外移除變空的子目錄，但不刪掉輸出目錄本身
         std::filesystem::path directory = file.parent_path();
         while (directory != base && directory.string().size() > base.string().size()) {
             if (!std::filesystem::is_empty(directory, error) || error) break;

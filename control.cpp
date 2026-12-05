@@ -20,7 +20,7 @@ atomic<bool> stop_flag{false};       // 是否已要求停止下載
 atomic<bool> listener_running{false};// 輸入執行緒是否應繼續執行
 thread listener_thread;
 
-// 將輸入指令轉為小寫，方便不分大小寫比對 q / quit / stop。
+// 將輸入指令轉成小寫，不分大小寫比對q/quit/stop
 string lowercase(string text) {
     for (char& character : text) {
         if (character >= 'A' && character <= 'Z') {
@@ -30,7 +30,7 @@ string lowercase(string text) {
     return text;
 }
 
-// 去除前後空白後，判斷輸入是否為停止指令。
+// 去掉前後空白後，判斷輸入是不是停止指令
 bool is_stop_command(const string& line) {
     const string whitespace = " \t";
     const string::size_type first = line.find_first_not_of(whitespace);
@@ -40,9 +40,9 @@ bool is_stop_command(const string& line) {
     return command == "q" || command == "quit" || command == "stop";
 }
 
-// 輸入執行緒主體。
-// 不直接用 getline(cin) 阻塞，而是先用 poll 等待 stdin 可讀（最多 200ms），
-// 這樣下載結束時主執行緒把 listener_running 設為 false，本執行緒就能自行結束並被 join。
+// 輸入執行緒主體
+// 不直接用getline(cin)阻塞，先用poll等待stdin可讀（最多200ms），
+// 這樣下載結束時主執行緒把listener_running設成false，本執行緒就能自行結束然後被join
 void listen_for_stop_command() {
     string line;
     while (listener_running.load() && !stop_flag.load()) {
@@ -60,7 +60,7 @@ void listen_for_stop_command() {
             if (errno == EINTR) continue;
             break;
         }
-        if (count == 0) break;  // stdin 已關閉（EOF），不再讀取輸入
+        if (count == 0) break;  // stdin已關閉（EOF），不再讀取輸入
 
         if (character == '\n') {
             if (is_stop_command(line)) {
@@ -76,22 +76,22 @@ void listen_for_stop_command() {
 
 }
 
-// 設定停止旗標，通知下載與網路等待迴圈安全中斷。
+// 設定停止旗標，通知下載跟網路等待迴圈安全中斷
 void request_stop() {
     stop_flag.store(true);
 }
 
-// 查詢是否已收到停止請求。
+// 查詢是否已收到停止請求
 bool stop_requested() {
     return stop_flag.load();
 }
 
-// 清除停止旗標（開始新下載前呼叫）。
+// 清除停止旗標（開始新下載前要呼叫）
 void reset_stop() {
     stop_flag.store(false);
 }
 
-// 啟動背景輸入監聽執行緒。
+// 啟動背景輸入監聽執行緒
 void start_stop_listener() {
     stop_stop_listener();  // 避免重複啟動
     reset_stop();
@@ -99,7 +99,7 @@ void start_stop_listener() {
     listener_thread = thread(listen_for_stop_command);
 }
 
-// 通知輸入監聽執行緒結束並等待 join 完成。
+// 通知輸入監聽執行緒結束等待join完成
 void stop_stop_listener() {
     listener_running.store(false);
     if (listener_thread.joinable()) {

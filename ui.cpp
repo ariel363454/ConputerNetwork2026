@@ -16,7 +16,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// 解析逗號分隔的檔案類型清單（例如 "jpg,png" 或 ".JPG, .png"），轉小寫並去重。
+// 解析逗號分隔的檔案類型清單（像"jpg,png"或".JPG, .png"），轉成小寫並去重
 bool parse_allowed_types(const string& text, vector<string>& result) {
     result.clear();
     if (text.empty()) return false;
@@ -46,7 +46,7 @@ bool parse_allowed_types(const string& text, vector<string>& result) {
     return !result.empty();
 }
 
-// 將檔案類型清單格式化為 "jpg, png" 顯示字串。
+// 把檔案類型清單格式化成"jpg, png"顯示字串
 string join_types(const vector<string>& types) {
     string text;
     for (size_t i = 0; i < types.size(); ++i) {
@@ -56,7 +56,7 @@ string join_types(const vector<string>& types) {
     return text;
 }
 
-// 嚴格解析非負整數（只接受純數字 0~9，避免 stoull 把 "-1" 轉成極大正數）。
+// 嚴格解析非負整數（只接受純數字0~9，避免stoull把"-1"轉成極大正數）
 bool parse_non_negative_size(const string& text, size_t& value) {
     if (text.empty()) return false;
     for (unsigned char c : text) {
@@ -73,7 +73,7 @@ bool parse_non_negative_size(const string& text, size_t& value) {
     }
 }
 
-// 解析檔案大小字串（例如 "102400"、"100KB"、"2MB"、"1GB"），回傳位元組數（必須 > 0）。
+// 解析檔案大小字串（像"102400"、"100KB"、"2MB"、"1GB"），回傳位元組數（要> 0）
 bool parse_byte_size(const string& raw, size_t& bytes) {
     const string whitespace = " \t\r";
     const string::size_type first = raw.find_first_not_of(whitespace);
@@ -110,7 +110,7 @@ bool parse_byte_size(const string& raw, size_t& bytes) {
 
 }
 
-// 印出命令列用法與所有支援的參數說明。
+// 印出命令列用法跟所有支援的參數說明
 void print_usage(const char* program) {
     cerr << "用法: " << program << " <URL> <輸出目錄> [選項]\n"
          << "\n"
@@ -124,7 +124,7 @@ void print_usage(const char* program) {
          << "  --max-size SIZE  只下載小於等於此大小的檔案（例如 5MB）\n";
 }
 
-// 驗證輸出目錄：若已存在則確認必須是資料夾，若不存在則自動遞迴建立。
+// 驗證輸出目錄： 如果已經存在要確認必須是資料夾，如果不存在就自動遞迴建立
 bool validate_output_directory(const string& path) {
     if (path.empty()) {
         cerr << "錯誤: 輸出目錄不可為空。\n";
@@ -157,7 +157,7 @@ bool validate_output_directory(const string& path) {
     return true;
 }
 
-// 命令列模式：解析 <URL> <輸出目錄> 與各項選項，完成格式檢查後填入 CommandLineOptions。
+// 命令列模式：解析 <URL> <輸出目錄> 跟各項選項，完成格式檢查後填入CommandLineOptions
 bool parse_command_line(int argc, char* argv[], CommandLineOptions& options) {
     if (argc == 2 && (string(argv[1]) == "-h" || string(argv[1]) == "--help")) {
         print_usage(argv[0]);
@@ -230,7 +230,7 @@ bool parse_command_line(int argc, char* argv[], CommandLineOptions& options) {
     return true;
 }
 
-// 互動模式（未帶命令列參數時）：依序提示使用者輸入 URL、輸出目錄與各項下載設定。
+// 互動模式（未帶命令列參數時）：照順序提示使用者輸入URL、輸出目錄跟各項下載設定
 bool read_interactive_options(CommandLineOptions& options) {
     cout << "請輸入 URL: ";
     if (!getline(cin, options.url) || options.url.empty()) {
@@ -306,7 +306,7 @@ bool read_interactive_options(CommandLineOptions& options) {
     return validate_output_directory(options.output_directory);
 }
 
-// 顯示目前生效的下載設定摘要。
+// 顯示目前生效的下載設定摘要
 void print_options(const CommandLineOptions& options) {
     cout << "URL: " << options.url << "\n"
          << "輸出目錄: " << options.output_directory << "\n"
@@ -326,7 +326,7 @@ namespace {
 
 enum class ResumeChoice { Resume, Restart, Failed };
 
-// 詢問使用者要「繼續」或「重新下載」；輸入不合法會重問，遇到 EOF 回傳 Failed。
+// 詢問使用者要繼續還是重新下載；輸入不合法會重問，遇到EOF回傳Failed
 ResumeChoice ask_resume_choice() {
     while (true) {
         cout << "請選擇：[1] 繼續下載（跳過已完成） / [2] 重新下載（刪除已完成檔案後從頭）: ";
@@ -358,10 +358,10 @@ ResumeChoice ask_resume_choice() {
 
 }
 
-// 程式主流程：讀取參數 → 偵測舊進度檔（繼續或重新）→ 啟動停止監聽執行緒 → 執行下載 → 回報結果。
+// 程式主流程：讀取參數→偵測舊進度檔（繼續或重新）→啟動停止監聽執行緒→執行下載→回報結果
 int run_program(int argc, char* argv[]) {
     CommandLineOptions options;
-    // 未帶參數進入互動模式，帶參數則走命令列模式，兩者產出相同的 CommandLineOptions 結構。
+    // 未帶參數進入互動模式，帶參數就走命令列模式，兩者產出相同的CommandLineOptions結構
     const bool valid = (argc == 1)
         ? read_interactive_options(options)
         : parse_command_line(argc, argv, options);
@@ -374,7 +374,7 @@ int run_program(int argc, char* argv[]) {
     }
     print_options(options);
 
-    // 偵測輸出目錄是否有上次停止留下的進度檔（必須在啟動停止監聽執行緒前詢問，避免爭搶 stdin）。
+    // 偵測輸出目錄是否有上次停止留下的進度檔（必須在啟動停止監聽執行緒前詢問，才不會搶stdin）
     ProgressData saved_progress;
     const ProgressData* resume_progress = nullptr;
     error_code exists_error;
@@ -436,7 +436,7 @@ int run_program(int argc, char* argv[]) {
         }
     }
 
-    // 下載前啟動獨立輸入執行緒（監聽 q/quit/stop），結束後務必 join 以釋放執行緒資源。
+    // 下載前啟動獨立輸入執行緒（監聽q/quit/stop），結束後要join釋放執行緒資源
     cout << "（下載中輸入 q 並按 Enter 可隨時停止）\n";
     string download_error;
     start_stop_listener();
@@ -447,7 +447,7 @@ int run_program(int argc, char* argv[]) {
                                           options.allowed_types,
                                           options.min_size, options.max_size);
     stop_stop_listener();
-    // 區分三種結束狀態：使用者停止（回傳 0）、起始頁或系統錯誤（回傳 1）、全部完成（回傳 0）。
+    // 區分三種結束狀態：使用者停止（回傳 0）、起始頁或系統錯誤（回傳 1）、全部完成（回傳 0）
     if (stop_requested()) {
         cout << "下載已停止。\n";
         return 0;

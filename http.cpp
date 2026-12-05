@@ -20,11 +20,11 @@ using namespace std;
 namespace {
 
 constexpr int IO_TIMEOUT_SECONDS = 10;
-constexpr int POLL_SLICE_MS = 200;  // 每次 poll 最多等 200ms，之後檢查停止旗標
+constexpr int POLL_SLICE_MS = 200;  // 每次poll最多等200ms，之後檢查停止旗標
 
-// 等待 socket 就緒（events 為 POLLIN 或 POLLOUT）。
-// 把總逾時切成 200ms 的小段，每段之間檢查停止旗標，因此不會卡在 recv / connect。
-// 回傳 1 = 就緒；0 = 逾時（errno=ETIMEDOUT）；-1 = 使用者停止（errno=ECANCELED）或 poll 錯誤。
+// 等待socket就緒（events是POLLIN或POLLOUT）
+// 把總逾時切成200ms的小段，每段之間檢查停止旗標，因此不會卡在recv/connect
+// 回傳1=就緒；0=逾時（errno=ETIMEDOUT）；-1=使用者停止（errno=ECANCELED）或poll錯誤
 int wait_socket(int socket_fd, short events) {
     int waited_ms = 0;
     while (true) {
@@ -47,8 +47,8 @@ int wait_socket(int socket_fd, short events) {
     }
 }
 
-// 可被停止的 recv：先確認 socket 有資料可讀才呼叫 recv，所以 recv 不會長時間阻塞。
-// 失敗時回傳 -1，並以 errno 區分 ECANCELED（使用者停止）、ETIMEDOUT（逾時）或其他錯誤。
+// 可被停止的recv：先確認socket有資料可讀才呼叫recv，所以recv不會長時間阻塞
+// 失敗時回傳-1，然後用errno區分ECANCELED（使用者停止）、ETIMEDOUT（逾時）或其他錯誤
 ssize_t recv_with_stop(int socket_fd, char* buffer, size_t length) {
     while (true) {
         if (wait_socket(socket_fd, POLLIN) <= 0) return -1;
@@ -58,7 +58,7 @@ ssize_t recv_with_stop(int socket_fd, char* buffer, size_t length) {
     }
 }
 
-// 根據 recv_with_stop 留下的 errno 產生錯誤訊息。
+// 根據recv_with_stop留下的errno產生錯誤訊息
 string recv_failure(const string& waiting_for) {
     if (errno == ECANCELED) return STOP_MESSAGE;
     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == ETIMEDOUT) {
@@ -67,7 +67,7 @@ string recv_failure(const string& waiting_for) {
     return string("recv 失敗: ") + strerror(errno);
 }
 
-// 以非阻塞模式建立 TCP 連線，透過 wait_socket 達成逾時上限與可隨時停止，最後還原原本的 socket flags。
+// 用非阻塞模式建立TCP連線，透過wait_socket達成逾時上限跟可隨時停止，最後還原原本的socket flags
 bool connect_with_timeout(int socket_fd, const sockaddr* address,
                           socklen_t address_length) {
     const int flags = fcntl(socket_fd, F_GETFL, 0);
@@ -78,7 +78,7 @@ bool connect_with_timeout(int socket_fd, const sockaddr* address,
         return false;
     }
     if (result < 0) {
-        // 非阻塞 connect：等待可寫代表連線完成，等待期間同樣可被停止。
+        // 非阻塞connect：等待可寫代表連線完成，等待期間同樣可被停止
         if (wait_socket(socket_fd, POLLOUT) <= 0) {
             const int saved_errno = errno;
             fcntl(socket_fd, F_SETFL, flags);
@@ -97,14 +97,14 @@ bool connect_with_timeout(int socket_fd, const sockaddr* address,
     return fcntl(socket_fd, F_SETFL, flags) == 0;
 }
 
-// 設定 socket 的讀寫逾時（作為 wait_socket 之外的底層保險）。
+// 設定socket的讀寫逾時（當作wait_socket之外的底層保險）
 void set_io_timeout(int socket_fd) {
     timeval timeout{IO_TIMEOUT_SECONDS, 0};
     setsockopt(socket_fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
     setsockopt(socket_fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
 }
 
-// 迴圈呼叫 send() 直到完整送出 request 字串（處理部分傳送與 EINTR）。
+// 迴圈呼叫send()直到完整送出request字串（處理部分傳送跟EINTR）
 bool send_all(int socket_fd, const string& request, string& error_message) {
     size_t sent = 0;
     while (sent < request.size()) {
@@ -126,7 +126,7 @@ bool send_all(int socket_fd, const string& request, string& error_message) {
     return true;
 }
 
-// 組合 HTTP Host header 值（預設 80 port 省略埠號，非 80 則附上 :port）。
+// 組合HTTP Host header值（預設80 port省略埠號，沒有80就附上:port）
 string host_header(const Url& url) {
     if (url.port == 80) {
         return url.host;
@@ -136,7 +136,7 @@ string host_header(const Url& url) {
 
 }
 
-// 依序執行 DNS 解析（getaddrinfo）、TCP 連線與送出手工組裝的 HTTP/1.1 GET 請求。
+// 依序執行DNS解析（getaddrinfo）、TCP連線跟送出手工組裝的HTTP/1.1 GET請求
 int send_get_request(const Url& url, string& error_message) {
     error_message.clear();
     if (url.scheme != "http") {
@@ -177,7 +177,7 @@ int send_get_request(const Url& url, string& error_message) {
         last_error = strerror(errno);
         close(socket_fd);
         socket_fd = -1;
-        if (stop_requested()) break;  // 使用者已停止，不再嘗試其他位址
+        if (stop_requested()) break;  // 使用者已經停止，不再嘗試其他位址
     }
     freeaddrinfo(addresses);
 
@@ -193,7 +193,7 @@ int send_get_request(const Url& url, string& error_message) {
         return -1;
     }
 
-    // 手工組裝 HTTP/1.1 GET 請求（使用 Connection: close，讓伺服器送完資料即關閉連線）。
+    // 手工組裝HTTP/1.1 GET請求（用Connection: close，讓伺服器送完資料就關閉連線）
     const string request = "GET " + (url.path.empty() ? "/" : url.path) +
                            " HTTP/1.1\r\n" +
                            "Host: " + host_header(url) + "\r\n" +
@@ -206,7 +206,7 @@ int send_get_request(const Url& url, string& error_message) {
     return socket_fd;
 }
 
-// 安全關閉 HTTP socket 描述符。
+// 安全關閉HTTP socket描述符
 void close_http_socket(int socket_fd) {
     if (socket_fd >= 0) {
         close(socket_fd);
@@ -216,7 +216,7 @@ void close_http_socket(int socket_fd) {
 
 namespace {
 
-// 去除 HTTP header 欄位值前後的空白與 tab。
+// 去掉HTTP header欄位值前後的空白跟tab
 string trim_header_value(const string& value) {
     const string whitespace = " \t";
     const string::size_type first = value.find_first_not_of(whitespace);
@@ -225,14 +225,14 @@ string trim_header_value(const string& value) {
     return value.substr(first, last - first + 1);
 }
 
-// 回傳轉成全小寫的字串副本（用於不分大小寫比對 header 名稱）。
+// 回傳轉成全小寫的字串副本（用於不分大小寫比對header名）
 string lowercase(string value) {
     transform(value.begin(), value.end(), value.begin(),
               [](unsigned char c) { return static_cast<char>(tolower(c)); });
     return value;
 }
 
-// 不分大小寫尋找指定名稱的 HTTP header 值，找不到回傳 nullptr。
+// 不分大小寫尋找指定名稱的HTTP header值，找不到回傳nullptr
 const string* find_header(const HttpResponse& response, const string& name) {
     const string wanted = lowercase(name);
     for (const auto& header : response.headers) {
@@ -241,8 +241,8 @@ const string* find_header(const HttpResponse& response, const string& name) {
     return nullptr;
 }
 
-// 解碼整段 Transfer-Encoding: chunked body。
-// 每塊格式為 "<十六進位長度>[;extension]\r\n<資料>\r\n"，直到長度為 0 的結尾塊 "0\r\n\r\n"。
+// 解碼整段Transfer-Encoding: chunked body
+// 每塊格式為"<十六進位長度>[;extension]\r\n<資料>\r\n"，直到長度為0的結尾塊"0\r\n\r\n"
 bool decode_chunked(const string& encoded, string& body, string& error_message) {
     size_t position = 0;
     body.clear();
@@ -252,7 +252,7 @@ bool decode_chunked(const string& encoded, string& body, string& error_message) 
             error_message = "chunked body 缺少 chunk size。";
             return false;
         }
-        // 去掉可選的 chunk extension（分號之後的附加參數）再轉成 16 進位整數。
+        // 去掉可選的chunk extension（分號之後的附加參數）再轉成16進位整數
         string size_text = encoded.substr(position, line_end - position);
         const size_t extension = size_text.find(';');
         if (extension != string::npos) size_text.erase(extension);
@@ -280,7 +280,7 @@ bool decode_chunked(const string& encoded, string& body, string& error_message) 
     }
 }
 
-// 解析 HTTP status line（例如 "HTTP/1.1 200 OK"），取出版本、狀態碼與原因片語。
+// 解析HTTP status line（像"HTTP/1.1 200 OK"），取出版本、狀態碼跟原因片語
 bool parse_status_line(const string& line, HttpResponse& response,
                       string& error_message) {
     istringstream stream(line);
@@ -306,7 +306,7 @@ bool parse_status_line(const string& line, HttpResponse& response,
 
 }
 
-// 一次接收完整 HTTP response 至記憶體並解析 status line、headers 與 body（供小型回應或測試用）。
+// 一次接收完整HTTP response至記憶體並解析status line、headers跟body（供小型回應或測試用）
 bool receive_http_response(int socket_fd, HttpResponse& response,
                            string& error_message) {
     response = HttpResponse{};
@@ -397,8 +397,8 @@ bool receive_http_response(int socket_fd, HttpResponse& response,
     return true;
 }
 
-// 串流接收 HTTP response：先收完 header 並交給 header_check 過濾，再邊收 body 邊寫入 output（避免大檔吃記憶體）。
-// 支援三種 body 傳輸方式：Transfer-Encoding: chunked、固定 Content-Length、以及無長度直到連線關閉。
+// 串流接收HTTP response：先收完header然後交給header_check過濾，再邊收body邊寫入output（避免大檔案吃記憶體）
+// 支援三種body傳輸方式：Transfer-Encoding: chunked、固定Content-Length、以及無長度直到連線關閉
 bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
                                      ostream& output, string& error_message,
                                      ProgressCallback progress,
@@ -413,7 +413,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         return false;
     }
 
-    // 階段 1：累積資料直到讀到 header 與 body 的分隔標記 "\r\n\r\n"。
+    // 階段1：累積資料直到讀到header跟body的分隔標記"\r\n\r\n"
     string pending;
     char buffer[8192];
     string::size_type header_end = string::npos;
@@ -430,7 +430,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         pending.append(buffer, static_cast<size_t>(count));
     }
 
-    // 階段 2：解析 status line 與每一行 "Key: Value" header。
+    // 階段2：解析status line跟每行"Key: Value" header
     const string header_block = pending.substr(0, header_end);
     response.raw_data = pending.substr(0, header_end + 4);
     response.body_start = header_end + 4;
@@ -458,7 +458,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         line_start = line_end + 2;
     }
 
-    // 階段 3：若為 3xx 取出 Location；若為 2xx 則先執行 header_check（檔案類型／大小預判），不符即早中止。
+    // 階段3：如果是3xx取出Location；如果是2xx就先執行header_check（檔案類型／大小預判），不符就提早中止
     if (response.status_code >= 300 && response.status_code < 400) {
         const string* location = find_header(response, "Location");
         if (location != nullptr) response.location = *location;
@@ -469,7 +469,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         return false;
     }
 
-    // 階段 4：依 header 選擇對應的串流寫檔方式，pending 中 "\r\n\r\n" 之後的位元組即為已預讀的 body 開頭。
+    // 階段4：照header選對應的串流寫檔方式，pending中"\r\n\r\n"之後的位元組即為已預讀的body開頭
     const string* transfer_encoding = find_header(response, "Transfer-Encoding");
     const string* content_length = find_header(response, "Content-Length");
     size_t total_length = 0;
@@ -481,7 +481,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
     if (progress) progress(0, total_length);
     string body_data = pending.substr(header_end + 4);
     bool size_exceeded = false;
-    // 若無 Content-Length 且設了 --max-size，寫入前檢查是否超限，避免大串流塞滿磁碟。
+    // 如果不是Content-Length且設了--max-size，寫入前檢查是否超限，避免塞滿磁碟
     auto check_size_limit = [&](size_t incoming) {
         if (max_body_bytes != nullptr && *max_body_bytes > 0 &&
             (incoming > *max_body_bytes || written_total > *max_body_bytes - incoming)) {
@@ -502,7 +502,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
         return static_cast<bool>(output);
     };
     if (transfer_encoding != nullptr && lowercase(*transfer_encoding).find("chunked") != string::npos) {
-        // 模式 A：Transfer-Encoding: chunked 串流解碼（逐塊解析十六進位長度並直接寫檔，定期清除已消費緩衝區）。
+        // 模式A：Transfer-Encoding: chunked串流解碼（逐塊解析十六進位長度並直接寫檔，定期清除已消費緩衝區）
         string encoded = body_data;
         size_t position = 0;
         while (true) {
@@ -538,7 +538,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
             if (position > 65536) { encoded.erase(0, position); position = 0; }
         }
     } else if (content_length != nullptr) {
-        // 模式 B：已知 Content-Length，精確讀滿指定位元組；若提前收到 EOF 視為中途斷線。
+        // 模式B：已知Content-Length，精確讀滿指定位元組；若提前收到EOF視為中途斷線
         size_t length = 0;
         try { length = stoull(trim_header_value(*content_length)); }
         catch (...) { error_message = "Content-Length 格式無效。"; return false; }
@@ -558,7 +558,7 @@ bool receive_http_response_to_stream(int socket_fd, HttpResponse& response,
             written += static_cast<size_t>(count);
         }
     } else {
-        // 模式 C：無 Content-Length 且非 chunked，因請求帶 Connection: close，持續讀到伺服器關閉連線為止。
+        // 模式C：沒有Content-Length且不是chunked，因請求帶Connection: close，持續讀到伺服器關閉連線為止
         if (!write_data(body_data.data(), body_data.size())) {
             if (!size_exceeded) error_message = "寫入 body 失敗。";
             return false;

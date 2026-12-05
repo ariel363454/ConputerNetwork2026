@@ -4,9 +4,9 @@
 
 using namespace std;
 
-// 擷取 HTML 標籤內所有 href 與 src 屬性值（支援雙引號、單引號與無引號，不分大小寫）。
+// 截取HTML標籤內所有href跟src屬性值（支援雙引號、單引號跟無引號，不分大小寫）
 void extract_html_links(const string& html, vector<string>& links) {
-    // 先逐段處理 <...>，避免把純文字中的 href= 誤認成屬性。
+    // 先逐段處理<...>，避免把純文字中的href=誤認成屬性
     const regex tag_pattern(R"(<[^>]*>)", regex::ECMAScript);
     const regex attribute_pattern(
         R"REGEX((?:^|\s)(href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))REGEX",
@@ -35,7 +35,7 @@ void extract_html_links(const string& html, vector<string>& links) {
 
 namespace {
 
-// 判斷是否為非 HTTP 資源的特殊連結（錨點、data URI、javascript、mailto、tel），改寫時原樣保留。
+// 判斷是不是非HTTP資源的特殊連結（錨點、data URI、javascript、mailto、tel），改寫時原樣保留
 bool ignored_reference(const std::string& reference) {
     if (reference.empty() || reference[0] == '#') return true;
     const std::string lower = [&]() {
@@ -51,8 +51,8 @@ bool ignored_reference(const std::string& reference) {
 
 }
 
-// 將 HTML 內的 href / src 改寫為離線可開啟的本機相對路徑；不允許外部網站時，外部連結維持原 URL。
-// 若 only_existing 為 true，只有本機目標檔實際存在（下載成功）時才改寫，失敗或未下載的連結保留原始網址。
+// 把HTML內的href/src改寫成離線可開啟的本機相對路徑；不允許外部網站時，外部連結維持原URL
+// 如果only_existing是true，只有本機目標檔實際存在（下載成功）時才改寫，失敗或未下載的連結保留原始網址
 bool rewrite_html_links(const string& html, const Url& current_url,
                         const filesystem::path& current_local_path,
                         const filesystem::path& output_directory,
@@ -109,12 +109,12 @@ bool rewrite_html_links(const string& html, const Url& current_url,
                                     replacement = relative.generic_string();
                                 }
                             } else {
-                                // 目標檔案下載失敗或未下載：以完整原始網址取代，避免離線點擊顯示找不到本機檔案。
+                                // 目標檔案下載失敗或未下載：以完整原始網址取代，避免離線點擊顯示找不到本機檔案
                                 replacement = url_to_string(target);
                             }
                         }
                     } else if (only_existing) {
-                        // 外部連結未允許下載時，統一以完整原始網址保留（包含 //host 形式）。
+                        // 外部連結未允許下載時，統一以完整原始網址保留（包含//host形式）
                         replacement = url_to_string(target);
                     }
                 }
